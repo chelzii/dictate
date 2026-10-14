@@ -24,6 +24,7 @@ from Xlib.ext import xtest
 
 from .config import (ACTIVE_PHASES, CACHE, CHROME_COMMAND, CHROME_PROFILE, CHROME_LAUNCH_TIMEOUT_S,
                      CONFIG, DEBUG, DEFAULT_SETTINGS, EXTENSION_CONNECT_TIMEOUT_S, HISTORY_SIZE,
+                     HISTORY_TAGS,
                      LIMIT_WARNING_S, MAX_TEXT, PAUSE_STOP_S, SILENCE_WARNING_S, SOCKET_PATH,
                      SOUNDS, VOICE_LEVEL)
 from .clipboard import get_clipboard, set_clipboard
@@ -118,7 +119,7 @@ class Daemon:
         self.panel.send({'phase': phase, 'status': status, **{k: v for k, v in extra.items() if v is not None}})
 
     def push_menu(self):
-        history = [{'text': h['text'], 'at': h['at']} for h in self.history]
+        history = [{'text': h['text'], 'at': h['at'], **({'tag': h['tag']} if h.get('tag') else {})} for h in self.history]
         message = {'type': 'menu', 'history': history, 'settings': self.settings}
         line = (json.dumps(message, ensure_ascii=False) + '\n').encode()
         try:
@@ -385,6 +386,13 @@ class Daemon:
                     self.pending_insert = text
                 answer = {'ok': False, 'error': str(e)}
             self.send_bridge({'type': 'insert-result', 'requestId': message.get('requestId'), **answer})
+        elif kind == 'history':
+            # A cancelled transcript (or text cleared from the backend page): never pasted,
+            # but kept in 最近转写 so it can still be copied.
+            text, tag = message.get('text'), message.get('tag')
+            if isinstance(text, str) and text.strip() and tag in HISTORY_TAGS:
+                self.history.appendleft({'text': text, 'at': time.strftime('%H:%M'), 'tag': tag})
+                self.push_menu()
         elif kind == 'timing' and isinstance(message.get('entry'), dict):
             self.log_timing(message['entry'])
 
@@ -484,7 +492,7 @@ class Daemon:
                 self.set_sleep(True)
         elif action == 'copy':
             index = message.get('index', 0)
-            if 0 <= index < len(self.history):
+            if isinstance(index, int) and 0 <= index < len(self.history):
                 try:
                     set_clipboard(self.history[index]['text'])
                     self.show('copied', '已复制到剪贴板。')

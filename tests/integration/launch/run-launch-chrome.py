@@ -139,16 +139,10 @@ try:
     cdp('load', str(EXTENSION))
     wait_for(lambda: status().get('connected'), 20)
     result['extensionConnectedAfterS'] = round(time.time() - pressed, 2)
-    # The replayed F9 reached the extension; this fresh profile has no dedicated page yet.
-    first = wait_for(lambda: status() if status().get('phase') == 'error' else None, 20)
-    assert '专用' in first.get('status', ''), first
-    result['replayedKeyAnswer'] = first['status']
-
-    # 2. Initialised, Chrome still without any window: F9 opens the page minimized, focus stays.
-    cdp('eval', EXTENSION_ID, 'chrome.storage.local.set({backendInitialized:true})')
-    time.sleep(1)
-    press_f9(D)
-    result['hudOpeningBackend'] = wait_for(lambda: hud() if hud().get('detail') == '正在打开 ChatGPT…' else None, 15)
+    # The replayed F9 reached the extension: with Chrome still windowless it opens the ChatGPT
+    # page in a minimized window, and focus stays on the input.
+    result['hudOpeningBackend'] = wait_for(lambda: hud() if hud().get('detail') == '正在打开 ChatGPT…' else None, 20)
+    result['replayedKeyDeliveredAfterS'] = round(time.time() - pressed, 2)
     pages = wait_for(lambda: [u for u in json.loads(cdp('pages')) if 'chatgpt.com' in u], 20)
     windows = json.loads(cdp('eval', EXTENSION_ID, 'chrome.windows.getAll().then(w=>w.map(x=>x.state))'))
     time.sleep(2)

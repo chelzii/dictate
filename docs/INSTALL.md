@@ -26,7 +26,7 @@ python3 scripts/dictate.py doctor
    python3 scripts/dictate.py install --extension-id YOUR_EXTENSION_ID
    ```
 
-4. 重新加载扩展。从面板打开专用 ChatGPT 页面，登录并手动听写一次以授权麦克风，清空草稿并绑定。
+4. 重新加载扩展。确认 Chrome 已登录 ChatGPT 并在 chatgpt.com 手动听写一次授权麦克风；第一次 F9 会自动在后台打开专用页，无需绑定。
 5. 点击目标输入框，F9 开始与结束。听写进行中 F8 取消；自动插入失败时，重新点击目标输入框后按 F8 重试。
 
 ```bash
@@ -65,7 +65,7 @@ python3 scripts/dictate.py update --source "$PWD"
 
 ## 从旧布局迁移
 
-已加载仓库根目录的旧扩展，在当前电脑保留了本地兼容入口。新用户始终加载 extension/。迁移已有 Chrome 加载目录时，应先卸载旧扩展再加载 extension/，核对新 ID 并重新安装，避免同时运行两份扩展。保留设置和缓存；不要在录音中更新。
+已加载仓库根目录（或指向它的符号链接）的旧扩展，在当前电脑保留了本地兼容入口。注意 Chrome 按解析后的真实路径计算本地扩展 ID：加载目录被换成符号链接后，重新加载会因 ID 不符而卡在“正在重新加载”。新用户始终加载 extension/。迁移已有 Chrome 加载目录时，应先卸载旧扩展再加载 extension/，核对新 ID 并重新安装，避免同时运行两份扩展。保留设置和缓存；不要在录音中更新。
 
 ## 关闭和卸载
 

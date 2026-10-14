@@ -102,7 +102,7 @@ with fixtures(browser=True), VirtualMic() as mic:
     key('F9')
     wait_for(lambda: status().get('phase') == 'error', 60)
     assert desktop_text() == ''
-    state = wait_for(lambda: hud() if hud().get('hint') == '点击复制' else None, 5)
+    state = wait_for(lambda: hud() if '点击复制' in hud().get('hint', '') else None, 5)
     x, y, w, h = geometry(panel_window())
     click_at(x + w // 2, y + h // 2)
     wait_for(lambda: hud().get('phase') == 'copied', 5)

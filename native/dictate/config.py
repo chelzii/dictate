@@ -29,4 +29,5 @@ LIMIT_WARNING_S = 60      # warn this long before the recording limit
 CHROME_LAUNCH_TIMEOUT_S = 45
 EXTENSION_CONNECT_TIMEOUT_S = 8
 HISTORY_SIZE = 10
+HISTORY_TAGS = {'cancelled', 'residue'}  # history entries supplied by the extension, never pasted
 DEBUG = bool(os.environ.get('DICTATION_DEBUG'))

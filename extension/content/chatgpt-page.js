@@ -3,10 +3,15 @@
   // updated extension always replaces a stale script left in the tab.
   const BUILD=globalThis.__backgroundDictationBuild;
   if (BUILD && globalThis.__backgroundDictationPage?.build===BUILD) return;
+  // Count only edits a person makes in the editor: trusted beforeinput (typing, paste, drop,
+  // cut, IME) and composition. ChatGPT writing a transcript into the editor does not fire
+  // beforeinput, so a late dictation result never looks like a user's own draft. The count
+  // survives re-injection, so ownership checks still hold after a service-worker restart.
+  let userEdits=globalThis.__backgroundDictationPage?.userEditCount?.() ?? 0,clearing=false;
   globalThis.__backgroundDictationPage?.dispose?.();
-  let userEdits=0,clearing=false;
   const onUserEdit=event=>{if(event.isTrusted && !clearing && editor()?.contains(event.target))userEdits++;};
-  document.addEventListener('input',onUserEdit,true);
+  const userEditEvents=['beforeinput','compositionstart'];
+  for(const type of userEditEvents)document.addEventListener(type,onUserEdit,true);
   const visible = el => !!el && !el.disabled && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
   function buttons() { return [...document.querySelectorAll('button,[role="button"]')].filter(visible); }
   function label(el) { return [el.getAttribute('aria-label'),el.getAttribute('title'),el.getAttribute('data-testid'),el.textContent].filter(Boolean).join(' ').trim(); }
@@ -135,7 +140,7 @@
   }
   function dispose() {
     if(waiter)settle({disposed:true});
-    document.removeEventListener('input',onUserEdit,true);
+    for(const type of userEditEvents)document.removeEventListener(type,onUserEdit,true);
   }
-  globalThis.__backgroundDictationPage={build:BUILD,point,click,state,waitChange,inspect,clear,dispose};
+  globalThis.__backgroundDictationPage={build:BUILD,point,click,state,waitChange,inspect,clear,dispose,userEditCount:()=>userEdits};
 })();

@@ -23,7 +23,7 @@ const editor=document.querySelector('[data-composer-markdown]');
 if(window.renderMode==='early'){editor.textContent='今天的工作已经完成。';setTimeout(stop,500);}
 else if(window.renderMode==='noResult'){stop();}
 else if(window.renderMode==='late'){stop();setTimeout(()=>editor.textContent='今天的工作',20);setTimeout(()=>editor.textContent='今天的工作已经完成。',160);}
-else {stop();setTimeout(()=>editor.textContent='今天的工作已经完成。',200);}
+else {stop();setTimeout(()=>editor.textContent='今天的工作已经完成。',window.lateMs||200);}
 };cancel.onclick=stop;send.onclick=()=>sent++;transcribeSend.onclick=()=>sent++;
 </script>`;
 const server=http.createServer(async(req,res)=>{res.setHeader('Content-Type','text/html; charset=utf-8');if(req.url.startsWith('/frame'))return res.end('<!doctype html><input id=frameTarget value=框><textarea id=frameArea></textarea>');
@@ -181,34 +181,47 @@ browser.on('Target.targetCreated',async({targetInfo})=>{
 await browser.call('Target.setDiscoverTargets',{discover:true});
 await foreground.cdp.call('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/'});await pause(150);
 await evaluate(backend.cdp,"document.querySelector('[data-composer-markdown]').textContent=''");
+const backendText=()=>evaluate(backend.cdp,"document.querySelector('[data-composer-markdown]').textContent");
+async function discardDone(){for(let i=0;i<80;i++){if(!(await state()).discardJob)return;await pause(100);}throw Error('discard did not finish: '+JSON.stringify(await state()));}
 await prepareArea();assert.equal((await invoke('toggle')).ok,true);
-const finishingAfterCancel=invoke('toggle');await pause(50);await invoke('cancel');await finishingAfterCancel;await pause(300);
-assert.equal(await evaluate(foreground.cdp,'area.value'),'');
-assert.equal(await evaluate(worker,`chrome.tabs.get(${backendId}).then(()=>false,()=>true)`),true,'cancelled transcription page is retired');
-assert.equal((await state()).backendTabId,undefined);
-await prepareArea();const freshStart=await invoke('toggle');assert.equal(freshStart.ok,true,'next F9 creates an uncontaminated backend: '+JSON.stringify(freshStart));
-const freshBackend=(await state()).backendTabId;assert.notEqual(freshBackend,backendId);
-await invoke('toggle');assert.equal(await evaluate(foreground.cdp,'area.value'),'今天的工作已经完成。');
-console.log('PASS F8 during transcription retires late results; next recording completes');
+const finishingAfterCancel=invoke('toggle');await pause(50);await invoke('cancel');await finishingAfterCancel;
+assert((await state()).discardJob,'cancelled transcription is being discarded');
+await discardDone();
+assert.equal(await evaluate(foreground.cdp,'area.value'),'','cancelled result is not inserted');
+assert.equal(await backendText(),'','late cancelled result is removed from the backend editor');
+assert.equal((await state()).backendTabId,backendId,'the warm backend page is kept');
+const kept=(await state()).recoveredResults[0];assert.deepEqual([kept.text,kept.tag],['今天的工作已经完成。','cancelled'],'cancelled text stays recoverable');
+await prepareArea();assert.equal((await invoke('toggle')).ok,true,'next F9 reuses the cleaned page');await invoke('toggle');
+assert.equal(await evaluate(foreground.cdp,'area.value'),'今天的工作已经完成。');
+console.log('PASS F8 during transcription: late result removed in place, kept for recovery; next recording reuses the warm page');
+// F9 right after F8 waits for the late result to be removed instead of failing on a draft.
+await evaluate(backend.cdp,'window.lateMs=900');
+await prepareArea();assert.equal((await invoke('toggle')).ok,true);
+const finishingQuick=invoke('toggle');await pause(50);await invoke('cancel');await finishingQuick;
+const queued=await invoke('toggle');assert.equal(queued.ok,true,'F9 right after F8: '+JSON.stringify(queued));
+assert.equal((await state()).dictationSession.phase,'recording');
+await evaluate(backend.cdp,'window.lateMs=200');await invoke('toggle');
+assert.equal(await evaluate(foreground.cdp,'area.value'),'今天的工作已经完成。','only the new transcript is inserted');
+assert((await state()).lastTiming.discardWaitMs>0,'start waited for the discard: '+JSON.stringify((await state()).lastTiming));
+console.log('PASS F9 right after F8 queues behind the discard, then records and inserts only the new text');
 // Recording cancellation keeps the warm page, and never inserts a result.
 await prepareArea();assert.equal((await invoke('toggle')).ok,true);await invoke('cancel');
-assert.equal((await state()).backendTabId,freshBackend);assert.equal(await evaluate(foreground.cdp,'area.value'),'');
+assert.equal((await state()).backendTabId,backendId);assert.equal(await evaluate(foreground.cdp,'area.value'),'');
+assert.equal((await state()).discardJob,undefined,'recording cancel has no late result to discard');
 console.log('PASS F8 while recording keeps the reusable backend');
-// A trusted manual edit on the backend must survive cancellation; only the binding is dropped.
-await evaluate(worker,`chrome.scripting.executeScript({target:{tabId:${freshBackend}},func:()=>document.title='cancel-protected-fixture'})`);
-const freshInfo=(await browser.call('Target.getTargets')).targetInfos.find(t=>t.type==='page'&&t.title==='cancel-protected-fixture');
-const protectedBackend=await connect('ws://127.0.0.1:'+port+'/devtools/page/'+freshInfo.targetId);
-await protectedBackend.call('Emulation.setFocusEmulationEnabled',{enabled:true});
-await evaluate(protectedBackend,"window.renderMode='noResult'");
+// A person typing into the backend during transcription: the text is not ours to erase. Without
+// the desktop service it cannot be saved to history, so it is left alone and the page unbound.
+await backend.cdp.call('Emulation.setFocusEmulationEnabled',{enabled:true});
+await evaluate(backend.cdp,"window.renderMode='noResult'");
 await prepareArea();assert.equal((await invoke('toggle')).ok,true);
 const protectedFinishing=invoke('toggle');await pause(50);
-await protectedBackend.call('Page.bringToFront');await evaluate(protectedBackend,"document.querySelector('[data-composer-markdown]').focus()");
-await protectedBackend.call('Input.insertText',{text:'手动草稿'});
-const editCheck=await evaluate(worker,`chrome.scripting.executeScript({target:{tabId:${freshBackend}},func:()=>__backgroundDictationPage.state({})})`);
+await backend.cdp.call('Page.bringToFront');await evaluate(backend.cdp,"document.querySelector('[data-composer-markdown]').focus()");
+await backend.cdp.call('Input.insertText',{text:'手动草稿'});
+const editCheck=await evaluate(worker,`chrome.scripting.executeScript({target:{tabId:${backendId}},func:()=>__backgroundDictationPage.state({})})`);
 assert(editCheck[0].result.userEdits>0,'native backend edit must be observed: '+JSON.stringify(editCheck));
-await invoke('cancel');await protectedFinishing;
-assert.equal(await evaluate(worker,`chrome.tabs.get(${freshBackend}).then(()=>true,()=>false)`),true,'manually edited page preserved');
-assert.equal(await evaluate(protectedBackend,"document.querySelector('[data-composer-markdown]').textContent"),'手动草稿');
+await invoke('cancel');await protectedFinishing;await discardDone();
+assert.equal(await evaluate(worker,`chrome.tabs.get(${backendId}).then(()=>true,()=>false)`),true,'manually edited page preserved');
+assert.equal(await backendText(),'手动草稿');
 assert.equal((await state()).backendTabId,undefined);
 await prepareArea();assert.equal((await invoke('toggle')).ok,true,'preserved manual draft does not block the new backend');await invoke('cancel');
 console.log('PASS manual backend drafts survive cancellation without blocking subsequent dictation');

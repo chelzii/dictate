@@ -42,6 +42,7 @@ BUSY = {'starting', 'transcribing', 'cancelling', 'closing'}
 ICONS = {'done': 'object-select-symbolic', 'copied': 'edit-copy-symbolic', 'error': 'dialog-warning-symbolic',
          'cancelled': 'window-close-symbolic'}
 FIX_HINTS = {'open-backend': '点击处理', 'copy': '点击复制'}
+HISTORY_TAGS = {'cancelled': '［已取消］', 'residue': '［后台残留］'}
 # Status texts that only repeat the title are not shown as a detail line.
 REDUNDANT = {'听写已取消。', '文字已填入原输入框。'}
 HINT_SECONDS = 4          # key hints first, then the remaining time
@@ -222,13 +223,16 @@ class Capsule:
             entry.connect('toggled', lambda e: send({'action': 'setting', 'key': key, 'value': e.get_active()}))
             self.menu.append(entry)
 
-        item('复制上次结果', lambda: send({'action': 'copy', 'index': 0}), bool(self.history))
+        # 复制上次结果 means the last pasted transcript; cancelled ones are only listed below.
+        latest = next((i for i, h in enumerate(self.history) if not h.get('tag')), None)
+        item('复制上次结果', lambda: send({'action': 'copy', 'index': latest}), latest is not None)
         recent = Gtk.MenuItem(label='最近转写')
         submenu = Gtk.Menu()
         for index, entry in enumerate(self.history):
             text = ' '.join(entry['text'].split())
             short = text if len(text) <= 22 else text[:22] + '…'
-            sub = Gtk.MenuItem(label=f"{entry['at']}  {short}")
+            tag = HISTORY_TAGS.get(entry.get('tag'), '')
+            sub = Gtk.MenuItem(label=f"{entry['at']}  {tag}{short}")
             sub.connect('activate', lambda _, i=index: send({'action': 'copy', 'index': i}))
             submenu.append(sub)
         recent.set_submenu(submenu)

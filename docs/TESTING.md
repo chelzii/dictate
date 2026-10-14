@@ -52,6 +52,6 @@ python3 tests/integration/install-lifecycle.py --dependency-venv /path/to/depend
 
 ## 转写中取消
 
-`python3 tests/manual/real/run-cancel-transcribing.py` 使用真实 F9/F8、已知语音和 GTK 目标输入框。检查转写中 F8、不填入取消结果、后续 F9 能转写。旧代码下实际复现了第二次开始被未清空草稿拦截；该脚本需要已重新加载修复后的正式扩展才能验收修复。
+`python3 tests/manual/real/run-cancel-transcribing.py` 使用真实 F9/F8、已知语音和 GTK 目标输入框，在结束录音后的不同时刻按 F8（含 F8 后立即 F9）。检查：取消的文字不填入；后台在耗时日志中记录 `discarded`（`cleared` 或 `empty`）；之后的 F9 不冷启动、不报草稿，新一段只填入一次。
 
-隔离回归另外覆盖迟到结果、取消后的新后台页、录音取消保留暖页、手动草稿保护及空闲 F8 隔离旧草稿。
+隔离回归（smoke）覆盖：迟到结果原页清除并保留可找回记录、F8 后立即 F9 排队、录音中取消、转写中手动编辑的保护，以及空闲 F8 处理旧草稿。

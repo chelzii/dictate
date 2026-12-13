@@ -245,7 +245,7 @@ class DesktopRegressionTests(unittest.TestCase):
         mic = start.return_value
         mic.name, mic.stop_at, mic.sent_stop = 'Dictate-test', None, False
         d.on_key('toggle', key_at=123)
-        start.assert_called_once_with(123)
+        start.assert_called_once_with(123, prefer_left=True)
         d.command.assert_called_once_with('toggle', target=self.target, keyAt=123000, mic=mic.name)
         d.on_key('toggle', key_at=123.25)
         mic.finish.assert_called_once_with(123.25, None)
@@ -478,7 +478,7 @@ class OptionalAudioTests(unittest.TestCase):
                 raise OSError('libpulse.so.0: cannot open shared object file')
             return original(name, *args, **kwargs)
         source = Path(__file__).resolve().parents[2] / 'native/dictate/audio.py'
-        spec = importlib.util.spec_from_file_location('dictate_optional_audio_test', source)
+        spec = importlib.util.spec_from_file_location('dictate._optional_audio_test', source)
         module = importlib.util.module_from_spec(spec)
         with patch('builtins.__import__', side_effect=without_libpulse):
             spec.loader.exec_module(module)

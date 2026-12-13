@@ -383,6 +383,22 @@ assert((await desktop()).ok);
 assert.equal(await work('deliveries.at(-1).text'),'第二段');
 console.log('PASS a late extension of the previous result is not inserted as the next one');
 
+// Only an empty webpage result should turn the local measurements into an error.
+await resetBackend();
+await back("window.renderMode='noResult'");
+assert((await startMic(testDevice.label)).ok);
+const endWithLevel=issue=>work(`__testRun('finish-mic',null,{finishMic:${JSON.stringify(testDevice.label)},
+  inputAudio:{issue:${JSON.stringify(issue)},channel:'left',volumePct:8,peakDbfs:-90.3}})`);
+const tooQuiet=await endWithLevel('lowVolume');
+assert.equal(tooQuiet.ok,false);
+assert.match(tooQuiet.error,/网页未返回文字.*8%/);
+assert.equal((await state()).lastTiming.inputAudio.issue,'lowVolume');
+await resetBackend();
+assert((await startMic(testDevice.label)).ok);
+assert((await endWithLevel('quiet')).ok);
+assert.equal(await work('deliveries.at(-1).text'),'今天的工作已经完成。');
+console.log('PASS low volume explains empty results without rejecting a valid transcript');
+
 // Stop while device discovery is awaiting Chrome. The stale callback cannot install a route.
 await resetBackend();
 await back(`(async()=>{

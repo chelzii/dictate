@@ -77,7 +77,7 @@ window.solid #panel {border-radius:0;box-shadow:none;}
 #panel.warning #hint, #panel.warning #timer {color:#f2b84b;}
 #panel.error #hint {color:#9ec3ff;}
 #detail {font-size:11px;color:rgba(238,240,244,.72);}
-#panel.warning #detail {color:#f2b84b;}
+#panel.warning #detail, #panel.input-warning #detail {color:#f2b84b;}
 #dot {min-width:8px;min-height:8px;margin:4px;border-radius:50%;background-color:#5fb38f;}
 #panel.recording #dot {background-color:#ff5c5c;animation:pulse 1.4s ease-out infinite;}
 @keyframes pulse {from {box-shadow:0 0 0 0 rgba(255,92,92,.55);} to {box-shadow:0 0 0 6px rgba(255,92,92,0);}}
@@ -303,6 +303,7 @@ class Capsule:
         check('空闲时自动隐藏', 'autoHide')
         check('提示音', 'sounds')
         check('按下即录（系统默认麦克风）', 'instantMic', True)
+        check('reSpeaker 优先左声道', 'respeakerLeft', True)
         check('只复制，不自动粘贴', 'copyOnly')
         check('停顿 3 秒自动结束', 'autoStopOnPause')
         self.menu.append(Gtk.SeparatorMenuItem())
@@ -552,6 +553,7 @@ class Capsule:
         if message.get('limitMs'):
             self.limit = message['limitMs'] / 1000
         if changed:
+            context.remove_class('input-warning')
             self.live_detail = ''
         self.phase = phase
         title, keys, linger = PHASES[phase]
@@ -616,6 +618,11 @@ class Capsule:
         if kind == 'level':
             self.on_level(float(message.get('value') or 0))
         elif kind == 'detail':
+            context = self.panel.get_style_context()
+            if message.get('inputWarning'):
+                context.add_class('input-warning')
+            else:
+                context.remove_class('input-warning')
             self.live_detail = (message.get('text') or '').strip()
             self.set_detail()
         elif kind == 'menu':

@@ -19,11 +19,12 @@ CHROME_COMMAND = json.loads(os.environ.get('DICTATION_CHROME_COMMAND',
 CHROME_PROFILE = os.environ.get('DICTATION_CHROME_PROFILE')
 
 DEFAULT_SETTINGS = {'autoHide': False, 'sounds': False, 'autoStopOnPause': False, 'sleeping': False,
-                    'instantMic': True, 'copyOnly': False}
+                    'instantMic': True, 'copyOnly': False, 'respeakerLeft': True}
 SOUNDS = {'start': 'message-new-instant', 'done': 'complete', 'warning': 'dialog-warning', 'error': 'dialog-error'}
 ACTIVE_PHASES = {'starting', 'recording', 'transcribing', 'cancelling'}
 MAX_TEXT = 512 * 1024
-VOICE_LEVEL = 0.05        # peak level (0..1) treated as speech
+VOICE_LEVEL = 0.05        # peak level (0..1) that starts the optional pause timer
+SOFT_LEVEL = 0.02         # preserve softer words once speech has started
 SILENCE_WARNING_S = 4     # no speech at all for this long -> "check the microphone"
 PAUSE_STOP_S = 3          # optional auto-finish after this much silence following speech
 LIMIT_WARNING_S = 60      # warn this long before the recording limit

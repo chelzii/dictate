@@ -27,7 +27,7 @@ from .config import (ACTIVE_PHASES, CACHE, CHROME_COMMAND, CHROME_PROFILE, CHROM
                      CONFIG, DEBUG, DEFAULT_SETTINGS, EXTENSION_CONNECT_TIMEOUT_S, HISTORY_SIZE,
                      HISTORY_TAGS,
                      LIMIT_WARNING_S, MAX_TEXT, PAUSE_STOP_S, SILENCE_WARNING_S, SOCKET_PATH,
-                     SOUNDS, VOICE_LEVEL)
+                     SOFT_LEVEL, SOUNDS, VOICE_LEVEL)
 from .clipboard import get_clipboard, set_clipboard
 from .protocol import Lines
 from .panel import Panel
@@ -231,7 +231,7 @@ class Daemon:
         start = action == 'toggle' and not self.live and (self.phase not in ACTIVE_PHASES or self.cancelled)
         if start and not self.closing and self.settings.get('instantMic') and (not self.extension_ready or self.supports_mic):
             try:
-                self.live = BufferedMic.open(key_at)
+                self.live = BufferedMic.open(key_at, prefer_left=self.settings.get('respeakerLeft', True))
             except OSError:
                 self.live = None  # PipeWire unavailable: normal browser capture still works.
         target = self.focus()
@@ -269,6 +269,7 @@ class Daemon:
             self.pending_insert = None
             self.mic_failure = None
             self.record(firstAudioMs=None, bufferedMic=bool(self.live), pendingInsert=False, phase=self.phase,
+                        inputAudio=self.live.quality.summary() if self.live else None,
                         status='正在打开本机麦克风…' if self.live else '请等网页录音提示再讲话。')
             if self.live:
                 fields['mic'] = self.live.name
@@ -287,7 +288,8 @@ class Daemon:
         debug('command', action, fields.get('keyAt'))
         self.serial += 1
         if fields.get('finishMic'):
-            fields.update(firstAudioMs=self.live.first_ms, backlogMs=self.backlog_ms)
+            fields.update(firstAudioMs=self.live.first_ms, backlogMs=self.backlog_ms,
+                          inputAudio=self.live.quality.summary())
         if action in ('toggle', 'cancel') and self.session_id:
             fields['sessionId'] = self.session_id
         self.send_bridge({'type': 'desktop-command', 'action': action, 'requestId': str(self.serial), **fields})
@@ -639,7 +641,7 @@ class Daemon:
     def finish_mic(self, key_at, reason=None):
         if self.live.stop_at is None:
             self.live.finish(key_at, reason)
-            self.record(status='已停录，正在送完已录声音…')
+            self.record(status='已停录，正在送完已录声音…', inputAudio=self.live.quality.summary())
             self.backlog_ms = round(len(self.live.data) * 1000 / BufferedMic.BYTES_PER_SECOND)
             self.show('transcribing', detail='已停录，正在送完已录声音…')
 
@@ -681,7 +683,8 @@ class Daemon:
         now = time.monotonic()
         self.recording = {'start': now, 'limit': limit_ms / 1000, 'voice': False, 'lastVoice': None,
                           'lastSample': None,
-                          'silentWarned': False, 'limitWarned': False, 'pauseStopped': False, 'nextRefresh': now}
+                          'warning': '', 'limitWarned': False, 'pauseStopped': False,
+                          'nextRefresh': now + 2 if self.live else now}
         self.meter.stop()
 
     def stop_recording(self):
@@ -699,11 +702,10 @@ class Daemon:
         if now >= rec.get('nextLevel', 0):
             self.panel.send({'type': 'level', 'value': round(level, 3)})
             rec['nextLevel'] = now + .06
-        if level >= VOICE_LEVEL:
+        # Once speech starts, a soft sentence ending must still reset the pause timer.
+        threshold = SOFT_LEVEL if self.live and rec['voice'] else VOICE_LEVEL
+        if level >= threshold:
             rec['voice'], rec['lastVoice'] = True, now
-            if rec['silentWarned']:
-                rec['silentWarned'] = False
-                self.panel.send({'type': 'detail', 'text': ''})
 
     def recording_tick(self):
         rec = self.recording
@@ -721,9 +723,17 @@ class Daemon:
             rec['waiting'] = True
             self.show('recording', detail='本机录音中，正在连接听写页…')
         fresh = rec['lastSample'] is not None and now - rec['lastSample'] < 1
-        if fresh and not rec['voice'] and elapsed > SILENCE_WARNING_S and not rec['silentWarned']:
-            rec['silentWarned'] = True
-            self.panel.send({'type': 'detail', 'text': '没有检测到声音，请检查麦克风'})
+        warning = ''
+        if self.live:
+            if now >= rec['nextRefresh']:
+                rec['nextRefresh'] = now + 2
+                self.live.refresh_volume()
+            warning = self.live.quality.warning(elapsed)
+        elif fresh and not rec['voice'] and elapsed > SILENCE_WARNING_S:
+            warning = '没有检测到声音，请检查麦克风'
+        if warning != rec['warning']:
+            rec['warning'] = warning
+            self.panel.send({'type': 'detail', 'text': warning, 'inputWarning': bool(warning)})
         if (self.settings['autoStopOnPause'] and fresh and rec['lastVoice'] is not None
                 and not rec['pauseStopped'] and rec['lastSample'] - rec['lastVoice'] >= PAUSE_STOP_S):
             rec['pauseStopped'] = True

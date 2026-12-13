@@ -112,7 +112,7 @@ function reportTiming(s,outcome,error){
   const t=s?.t;if(!t)return;
   const span=(a,b)=>t[a] && t[b]?t[b]-t[a]:undefined;
   const entry={at:new Date().toISOString(),version:chrome.runtime.getManifest().version,sessionId:s.id,
-    firstAudioMs:t.firstAudioMs,backlogMs:t.backlogMs,cleanupMs:span('inserted','cleaned'),
+    firstAudioMs:t.firstAudioMs,backlogMs:t.backlogMs,inputAudio:t.inputAudio,cleanupMs:span('inserted','cleaned'),
     pageReason:t.pageReason,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
     startupMs:span('key','recording'),openPageMs:span('opened','pageReady'),recordMs:span(s.mic?'key':'recording','stopKey'),
     ...(s.mic?{bufferedMic:true,drainMs:span('stopKey','finishClick')}:{}),
@@ -495,7 +495,17 @@ async function finish(s,keyAt,reason){
   await Promise.all([chrome.alarms.clear(watchdog(s.id)),save(s),clicking.then(()=>publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail})),badge('…'),toast(s,'ChatGPT 正在转写…')]);
   const ready=st=>st.start && !st.finish && !st.cancel && (st.text || '').trim();
   const timeout='转写等待超时。请查看原听写页，若已有文字，可手动复制。';
-  const empty='网页未返回文字。请检查原听写页和麦克风，下次 F9 将换页重试。';
+  const input=s.t.inputAudio;
+  const hint={
+    muted:'麦克风已静音，请检查系统输入。',
+    lowVolume:`麦克风输入仅 ${input?.volumePct}%，请调高后重试。`,
+    silent:'本机几乎没有收到声音，请检查输入设备。',
+    quiet:'本机收音偏小，请靠近麦克风再试。',
+    hot:'输入多次接近满幅，请稍远离麦克风。',
+    short:'录音过短，请再说一次。',
+    ok:'本机有声音，下次 F9 会更换听写页。'
+  }[input?.issue];
+  const empty='网页未返回文字。'+(hint || '请检查原听写页和麦克风，下次 F9 将换页重试。');
   const deadline=Date.now()+90000;
   // Page states after stopping, for the timing log: [ms, start, finish, cancel, text length].
   const trace=s.t.trace=[];let last='';
@@ -662,7 +672,8 @@ async function run(action,tab,desktopTarget,keyAt=Date.now(),reason){
     }
     if(action==='finish-mic' && (!s?.mic || s.mic!==desktopTarget?.finishMic || s.phase!=='recording'))return {ok:false};
     if(s?.phase==='recording'){
-      if(action==='finish-mic')Object.assign(s.t,{firstAudioMs:desktopTarget.firstAudioMs,backlogMs:desktopTarget.backlogMs});
+      if(action==='finish-mic')Object.assign(s.t,{firstAudioMs:desktopTarget.firstAudioMs,
+        backlogMs:desktopTarget.backlogMs,inputAudio:desktopTarget.inputAudio});
       await finish(s,keyAt,reason);
     }
     else if(s)throw Error('上次任务尚未完成，请点击取消，再重新开始。');

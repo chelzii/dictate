@@ -1,5 +1,11 @@
 # 输入兼容性与等待优化
 
+## 0.2.7 后台回填和硬件输出
+
+Chrome 的站点权限按需申请。F9 在已授权网页绑定原始编辑器，切到其他网页时仍通过原文档执行插入。已有声音而页面短暂显示为空时最多容许约 3 秒的连续空白。收到有效结果即进入原稳定性判断。
+
+双声道 reSpeaker Flex 根据启动时的实际映射选择自动增强波束或识别波束。默认优先增强路径。识别输出采用固定增益，音量显示和轻声判定按较低信号适配，日志保留实际峰值。详见 [XMOS 处理链](https://www.xmos.com/documentation/XM-014888-PC/pdf/xvf3800_datasheet_v3.2.1.pdf#page=11)和 [XMOS 识别输出配置](https://www.xmos.com/documentation/XM-014888-PC/pdf/xvf3800_user_guide_v3.2.1.pdf#page=76)。
+
 ## 0.2.6 收音检查
 
 - 两声道 reSpeaker Flex XVF3800 的系统输入映射为 FL、FR 时，默认由 PipeWire 直接选取 FL，不改变设备全局路由。音频仍以 48 kHz、单声道、16 位送入临时麦克风。沿用 Chrome 的音频处理，不叠加数字放大器。

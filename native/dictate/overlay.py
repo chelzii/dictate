@@ -303,7 +303,18 @@ class Capsule:
         check('空闲时自动隐藏', 'autoHide')
         check('提示音', 'sounds')
         check('按下即录（系统默认麦克风）', 'instantMic', True)
-        check('reSpeaker 优先左声道', 'respeakerLeft', True)
+        flex = Gtk.MenuItem(label='reSpeaker 拾音方式')
+        modes = Gtk.Menu()
+        first = None
+        for key, title in [('auto', '自动跟踪 · 增强人声'), ('asr', '自动跟踪 · 语音识别'), ('mix', '系统默认混音')]:
+            entry = Gtk.RadioMenuItem.new_with_label_from_widget(first, title)
+            first = first or entry
+            entry.set_active(self.settings.get('respeakerMode', 'auto') == key)
+            entry.connect('toggled', lambda e, mode=key: e.get_active() and
+                          send({'action': 'setting', 'key': 'respeakerMode', 'value': mode}))
+            modes.append(entry)
+        flex.set_submenu(modes)
+        self.menu.append(flex)
         check('只复制，不自动粘贴', 'copyOnly')
         check('停顿 3 秒自动结束', 'autoStopOnPause')
         self.menu.append(Gtk.SeparatorMenuItem())
@@ -557,7 +568,7 @@ class Capsule:
             self.live_detail = ''
         self.phase = phase
         title, keys, linger = PHASES[phase]
-        self.title.set_text(title)
+        self.title.set_text('已填入原网页' if phase == 'done' and status == '已填入原网页。' else title)
         recording = phase == 'recording'
         if entering_recording:
             self.record_started = time.monotonic() - message.get('elapsedMs', 0) / 1000

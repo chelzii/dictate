@@ -1,6 +1,9 @@
 """Local capture, a temporary PipeWire microphone and the browser-only level meter."""
 import array
 import math
+import json
+import re
+import shutil
 import os
 import subprocess
 import time
@@ -95,18 +98,50 @@ class Meter:
         self.source = None
 
 
-def use_respeaker_left(source):
-    """Only the two-channel Flex provides the processed voice output we measured on FL."""
+def read_flex_routes():
+    """Read the output mux once at startup, off the F9 path. Never write to the DSP."""
+    tool = shutil.which('xvf_host')
+    if not tool:
+        return {}
+    try:
+        result = subprocess.check_output([tool, 'AUDIO_MGR_OP_ALL', '--pid', '0x001c'],
+                                         timeout=1, stderr=subprocess.DEVNULL, text=True)
+        match = re.search(r'^AUDIO_MGR_OP_ALL:\s*(\[.*\])', result, re.M)
+        values = json.loads(match[1]) if match else []
+        if len(values) != 12:
+            return {}
+        # Three (category, source) pairs per output. PK0 is used by the 2-channel firmware.
+        routes = {'FL': values[:2], 'FR': values[6:8]}
+        if [7, 3] in routes.values():
+            # If ASR is disabled category 7 carries a single microphone's AEC residual.
+            flag = subprocess.check_output([tool, 'AEC_ASROUTONOFF', '--pid', '0x001c'],
+                                           timeout=1, stderr=subprocess.DEVNULL, text=True)
+            if not re.search(r'^AEC_ASROUTONOFF:\s*\[1\]', flag, re.M):
+                routes = {key: output for key, output in routes.items() if output != [7, 3]}
+        return routes
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
+def flex_channel(source, routes, mode):
+    """Choose the DSP's moving beam by role, independent of which USB side carries it."""
     product = source.proplist.get('device.product.name') or source.description
-    return ('reSpeaker Flex XVF3800' in product and '2Ch' in product
-            and source.channel_list == ['front-left', 'front-right'])
+    if ('reSpeaker Flex XVF3800' not in product or '2Ch' not in product
+            or source.channel_list != ['front-left', 'front-right'] or mode == 'mix'):
+        return None
+    # [8,0] and [8,1] mirror [6,3] on the standard Flex firmware.
+    enhanced = next((side for side, output in routes.items()
+                     if output in ([6, 3], [8, 0], [8, 1])), None)
+    asr = next((side for side, output in routes.items() if output == [7, 3]), None)
+    return (asr or enhanced) if mode == 'asr' else (enhanced or asr)
 
 
 class InputQuality:
     """Summarize the input before padding and before Chrome's own gain control."""
 
-    def __init__(self, left=False):
-        self.left = left
+    def __init__(self, channel=None):
+        self.channel = channel
+        self.asr = False
         self.volume = None
         self.muted = False
         self.peak = 0
@@ -116,7 +151,7 @@ class InputQuality:
 
     def settings(self, device):
         levels = device.volume.values
-        self.volume = round(100 * (levels[0] if self.left else max(levels)))
+        self.volume = round(100 * (levels[int(self.channel == 'FR')] if self.channel else max(levels)))
         self.muted = bool(device.mute)
 
     def observe(self, level):
@@ -124,9 +159,13 @@ class InputQuality:
         self.peak = max(self.peak, level)
         self.frames += 1
         self.audible += level >= .001
-        self.strong += level >= SOFT_LEVEL
+        # The fixed-gain ASR signal is quieter. Scale only the meter, never the PCM.
+        self.strong += self.meter_level(level) >= SOFT_LEVEL
         self.hot.append(level >= .999)
         self.overloaded |= sum(self.hot) >= 3
+
+    def meter_level(self, level):
+        return min(1.0, level * 10) if self.asr else level
 
     def issue(self):
         if self.muted or self.volume == 0:
@@ -155,7 +194,9 @@ class InputQuality:
         return ''
 
     def summary(self):
-        return {'channel': 'left' if self.left else 'default', 'volumePct': self.volume,
+        return {'channel': {'FL': 'left', 'FR': 'right'}.get(self.channel, 'default'),
+                'profile': ('asr' if self.asr else 'enhanced') if self.channel else 'system',
+                'volumePct': self.volume,
                 'peakDbfs': round(20 * math.log10(self.peak), 1) if self.peak else None,
                 'issue': self.issue()}
 
@@ -171,10 +212,10 @@ class BufferedMic:
     BYTES_PER_SECOND = RATE * 2
     FORMAT = ['--rate', str(RATE), '--channels', '1', '--format', 's16', '--latency', '10ms']
 
-    def __init__(self, source, name, key_at, *, left=False):
+    def __init__(self, source, name, key_at, *, channel=None):
         self.name = name
         self.source = source
-        self.quality = InputQuality(left)
+        self.quality = InputQuality(channel)
         self.key_at = key_at
         self.stop_at = None
         self.stop_reason = None
@@ -186,9 +227,9 @@ class BufferedMic:
         self.first_ms = None
         self.started = self.last_read = self.last_write = time.monotonic()
         self.capture = self.output = None
-        channel = ['--channel-map', 'FL', '-P', '{ stream.dont-remix=true }'] if left else []
+        mapping = ['--channel-map', channel, '-P', '{ stream.dont-remix=true }'] if channel else []
         self.capture = subprocess.Popen(
-            ['stdbuf', '-o0', 'pw-record', '--target', source, *self.FORMAT, *channel, '-'],
+            ['stdbuf', '-o0', 'pw-record', '--target', source, *self.FORMAT, *mapping, '-'],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
             # A source, never a speaker. No default-device changes or moving other Chrome streams.
@@ -204,7 +245,7 @@ class BufferedMic:
             raise
 
     @classmethod
-    def open(cls, key_at, *, prefer_left=True):
+    def open(cls, key_at, *, routes=None, mode='auto'):
         if pulsectl is None:
             raise OSError('音频服务不可用')
         try:
@@ -215,8 +256,9 @@ class BufferedMic:
             raise OSError('无法读取默认麦克风') from exc
         if not source or source.endswith('.monitor') or source.startswith('Dictate-'):
             raise OSError('请先选择系统默认麦克风')
-        left = prefer_left and use_respeaker_left(device)
-        mic = cls(source, 'Dictate-' + os.urandom(8).hex(), key_at, left=left)
+        channel = flex_channel(device, routes or {}, mode)
+        mic = cls(source, 'Dictate-' + os.urandom(8).hex(), key_at, channel=channel)
+        mic.quality.asr = bool(channel and routes[channel] == [7, 3])
         mic.quality.settings(device)
         return mic
 
@@ -249,7 +291,7 @@ class BufferedMic:
             level = self.peak / 32768
             self.quality.observe(level)
             self.peak = self.samples = 0
-            return level
+            return self.quality.meter_level(level)
 
     def play(self):
         self.ready = True

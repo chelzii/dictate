@@ -125,6 +125,31 @@ class PendingInsertTests(unittest.TestCase):
         daemon.on_panel({'action':'copy'})
         copy.assert_called_with('保留的转写')
 
+    def test_web_delivery_never_pastes_on_desktop_and_keeps_recovery(self):
+        d = self.daemon()
+        d.push_menu = Mock()
+        d.session_id = 'bound'
+        d.on_bridge(dict(type='insert', sessionId='bound', web=True, target=None, text='后台'))
+        d.paste.assert_not_called()
+        self.assertTrue(d.send_bridge.call_args.args[0]['ok'])
+        self.assertIsNone(d.pending_insert)
+        self.assertEqual(d.history[0]['text'], '后台')
+        d.on_bridge(dict(type='retain', sessionId='old', text='过期'))
+        self.assertIsNone(d.pending_insert)
+        d.on_bridge(dict(type='retain', sessionId='bound', text='后台'))
+        self.assertEqual(d.pending_insert, '后台')
+        d.paste.assert_not_called()
+
+    @patch('dictate.daemon.set_clipboard')
+    def test_copy_only_has_priority_over_a_bound_web_editor(self, copy):
+        d = self.daemon()
+        d.settings['copyOnly'] = True
+        d.push_menu = Mock()
+        d.on_bridge(dict(type='insert', web=True, target=None, text='仅复制'))
+        d.paste.assert_not_called()
+        copy.assert_called_once_with('仅复制')
+        self.assertTrue(d.send_bridge.call_args.args[0]['copied'])
+
     def test_stale_session_cannot_insert_or_replace_current_state(self):
         d = self.daemon()
         d.session_id = 'current'
@@ -245,7 +270,7 @@ class DesktopRegressionTests(unittest.TestCase):
         mic = start.return_value
         mic.name, mic.stop_at, mic.sent_stop = 'Dictate-test', None, False
         d.on_key('toggle', key_at=123)
-        start.assert_called_once_with(123, prefer_left=True)
+        start.assert_called_once_with(123, routes=None, mode='auto')
         d.command.assert_called_once_with('toggle', target=self.target, keyAt=123000, mic=mic.name)
         d.on_key('toggle', key_at=123.25)
         mic.finish.assert_called_once_with(123.25, None)

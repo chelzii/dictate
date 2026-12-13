@@ -31,7 +31,7 @@ from .config import (ACTIVE_PHASES, CACHE, CHROME_COMMAND, CHROME_PROFILE, CHROM
 from .clipboard import get_clipboard, set_clipboard
 from .protocol import Lines
 from .panel import Panel
-from .audio import BufferedMic, Meter
+from .audio import BufferedMic, Meter, read_flex_routes
 from .hotkeys import KEYS, LOCK_MASKS, same_target
 
 def debug(*parts):
@@ -71,6 +71,7 @@ def chrome_running():
 
 class Daemon:
     live = None
+    flex_routes = None
     supports_mic = False
     mic_failure = None
     session_id = None
@@ -89,7 +90,10 @@ class Daemon:
             self.settings = {**DEFAULT_SETTINGS, **json.loads(self.settings_path.read_text())}
         except (OSError, ValueError):
             self.settings = dict(DEFAULT_SETTINGS)
-        self.status = {'pid': os.getpid(), 'connected': False, 'phase': 'idle', 'keys': {'toggle': 'F9', 'cancel': 'F8'},
+        if self.settings.pop('respeakerLeft', None) is False:
+            self.settings['respeakerMode'] = 'mix'
+        self.flex_routes = read_flex_routes()
+        self.status = {'pid': os.getpid(), 'flexRoutes': self.flex_routes, 'connected': False, 'phase': 'idle', 'keys': {'toggle': 'F9', 'cancel': 'F8'},
                        'sleeping': self.settings['sleeping']}
         self.phase = 'idle'
         self.closing = False
@@ -145,7 +149,12 @@ class Daemon:
 
     def update_setting(self, key, value):
         if key in DEFAULT_SETTINGS and key != 'sleeping':
-            self.settings[key] = bool(value)
+            if key == 'respeakerMode':
+                if value not in ('auto', 'asr', 'mix'):
+                    return
+                self.settings[key] = value
+            else:
+                self.settings[key] = bool(value)
             self.save_settings()
             self.push_menu()
 
@@ -231,7 +240,7 @@ class Daemon:
         start = action == 'toggle' and not self.live and (self.phase not in ACTIVE_PHASES or self.cancelled)
         if start and not self.closing and self.settings.get('instantMic') and (not self.extension_ready or self.supports_mic):
             try:
-                self.live = BufferedMic.open(key_at, prefer_left=self.settings.get('respeakerLeft', True))
+                self.live = BufferedMic.open(key_at, routes=self.flex_routes, mode=self.settings.get('respeakerMode', 'auto'))
             except OSError:
                 self.live = None  # PipeWire unavailable: normal browser capture still works.
         target = self.focus()
@@ -287,6 +296,8 @@ class Daemon:
     def command(self, action, **fields):
         debug('command', action, fields.get('keyAt'))
         self.serial += 1
+        if action == 'toggle' and self.settings.get('copyOnly'):
+            fields['copyOnly'] = True
         if fields.get('finishMic'):
             fields.update(firstAudioMs=self.live.first_ms, backlogMs=self.backlog_ms,
                           inputAudio=self.live.quality.summary())
@@ -495,11 +506,16 @@ class Daemon:
         elif kind == 'insert':
             if self.cancelled or self.is_stale(message):
                 self.complete_insert(message, cancelled=True)
-            elif self.f9_held or self.f8_held:
+            elif not message.get('web') and (self.f9_held or self.f8_held):
                 self.deferred = (time.monotonic() + 2, message)
                 self.panel.send({'type': 'detail', 'text': '松开快捷键后粘贴…'})
             else:
                 self.complete_insert(message)
+        elif kind == 'retain' and not self.is_stale(message) and not self.cancelled:
+            # A bound webpage changed before delivery. Keep F8 available without a second paste.
+            text = message.get('text')
+            if isinstance(text, str) and text and len(text.encode()) <= MAX_TEXT:
+                self.pending_insert = text
         elif kind == 'history':
             # A cancelled transcript (or text cleared from the backend page): never pasted,
             # but kept in 最近转写 so it can still be copied.
@@ -540,7 +556,7 @@ class Daemon:
                 if copied:
                     set_clipboard(text)
                     self.restore = None
-                else:
+                elif not message.get('web'):
                     self.paste(text, message.get('target'))
                 self.pending_insert = None
                 answer = {'ok': True, 'copied': copied}

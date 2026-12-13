@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from dictate.audio import BufferedMic, InputQuality, use_respeaker_left
+from dictate.audio import BufferedMic, InputQuality, flex_channel, read_flex_routes
 from dictate.daemon import Daemon
 
 
@@ -14,31 +14,61 @@ def device(product='reSpeaker Flex XVF3800 C16K2Ch', volumes=(.8, .8), muted=Fal
 
 
 class InputQualityTests(unittest.TestCase):
-    def test_left_is_specific_to_stereo_flex(self):
+    @patch('dictate.audio.shutil.which', return_value='/opt/bin/xvf_host')
+    @patch('dictate.audio.subprocess.check_output')
+    def test_route_follows_dsp_not_physical_side(self, command, which):
+        command.return_value = 'AUDIO_MGR_OP_ALL: [8, 0, 1, 0, 1, 2, 7, 3, 1, 1, 1, 3]\nDone!'
+        command.return_value += '\nAEC_ASROUTONOFF: [1]'
+        routes = read_flex_routes()
+        self.assertEqual(flex_channel(device(), routes, 'auto'), 'FL')
+        self.assertEqual(flex_channel(device(), routes, 'asr'), 'FR')
+        swapped = {'FL': [7, 3], 'FR': [6, 3]}
+        self.assertEqual(flex_channel(device(), swapped, 'auto'), 'FR')
+        self.assertEqual(flex_channel(device(), swapped, 'asr'), 'FL')
+        self.assertIsNone(flex_channel(device(), swapped, 'mix'))
+        self.assertIsNone(flex_channel(device(), {}, 'auto'))
+        command.return_value = command.return_value.replace('AEC_ASROUTONOFF: [1]', 'AEC_ASROUTONOFF: [0]')
+        self.assertEqual(read_flex_routes(), {'FL': [8, 0]})
+        command.side_effect = OSError('no control')
+        self.assertEqual(read_flex_routes(), {})
+
+    def test_other_devices_keep_default(self):
+        routes = {'FL': [8, 0], 'FR': [7, 3]}
+        for name in ('reSpeaker Flex XVF3800 C16K6Ch', 'USB stereo microphone'):
+            self.assertIsNone(flex_channel(device(name), routes, 'auto'))
         d = device()
-        self.assertTrue(use_respeaker_left(d))
-        self.assertFalse(use_respeaker_left(device('reSpeaker Flex XVF3800 C16K6Ch')))
-        self.assertFalse(use_respeaker_left(device('USB stereo microphone')))
         d.channel_list = ['mono']
-        self.assertFalse(use_respeaker_left(d))
+        self.assertIsNone(flex_channel(d, routes, 'auto'))
 
     @patch('dictate.audio.subprocess.Popen')
     @patch('dictate.audio.pulsectl')
     def test_flex_capture_can_switch_back_to_default_without_changing_relay(self, pulse, launch):
         pulse.Pulse.return_value.__enter__.return_value.source_default_get.return_value = device()
         with patch('os.set_blocking'):
-            for prefer_left in [True, False]:
-                mic = BufferedMic.open(0, prefer_left=prefer_left)
+            for mode in ('auto', 'asr', 'mix'):
+                mic = BufferedMic.open(0, routes={'FL': [8, 0], 'FR': [7, 3]}, mode=mode)
                 capture = launch.call_args_list[-2].args[0]
                 relay = launch.call_args_list[-1].args[0]
-                self.assertEqual('FL' in capture, prefer_left)
+                self.assertEqual('FL' in capture, mode == 'auto')
+                self.assertEqual('FR' in capture, mode == 'asr')
                 self.assertNotIn('FL', relay)
                 self.assertEqual(relay[relay.index('--channels')+1], '1')
                 self.assertEqual(mic.quality.volume, 80)
                 mic.close()
 
+    def test_fixed_gain_meter_does_not_change_raw_peak(self):
+        q = InputQuality('FR')
+        q.asr = True
+        q.settings(device(volumes=(.8, .9)))
+        for _ in range(24):
+            q.observe(.006)
+        self.assertEqual(q.volume, 90)
+        self.assertEqual(q.issue(), 'ok')
+        self.assertEqual(q.summary()['peakDbfs'], -44.4)
+        self.assertEqual(q.meter_level(.006), .06)
+
     def test_low_volume_and_mute_take_priority_then_recover(self):
-        q = InputQuality(left=True)
+        q = InputQuality('FL')
         q.settings(device(volumes=(.0784, .8)))
         self.assertIn('8%', q.warning(0))
         self.assertEqual(q.issue(), 'lowVolume')

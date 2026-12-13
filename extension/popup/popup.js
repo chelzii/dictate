@@ -19,3 +19,30 @@ button('copy',async()=>{if(!$('result').value)throw Error('还没有转写文字
 button('diagnose',async()=>{const r=await send('diagnose');$('diagnostic').textContent=JSON.stringify(r.diagnostic,null,2);});
 button('saveSelectors',async()=>{const selectors={};for(const key of ['start','finish','cancel'])selectors[key]=$(key+'Selector').value.trim();await send('selectors',{selectors});show('按钮选择器已保存。');});
 refresh().catch(e=>show(e.message,true));
+
+// Optional persistent access is requested for the displayed host only, on an explicit click.
+async function showSiteAccess(){
+  const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+  if(!/^https?:\/\//.test(tab?.url || ''))return;
+  const url=new URL(tab.url);
+  const pattern=url.protocol+'//'+url.hostname+'/*';
+  const required=chrome.runtime.getManifest().host_permissions.includes(pattern);
+  const enabled=required || (await chrome.permissions.getAll()).origins?.includes(pattern);
+  $('backgroundAccess').hidden=false;
+  $('accessInfo').textContent=enabled
+    ? url.hostname+' 已启用。F9 开始时记住原输入框，转写后原位填入，不切换标签。'
+    : '允许扩展访问 '+url.hostname+'，以后在本站按 F9 听写时，即可离开标签页等待结果。';
+  const button=$('siteAccess');
+  button.hidden=required;
+  button.textContent=enabled?'撤销本站的后台回填授权':'为此网站开启后台回填';
+  button.classList.toggle('secondary',!!enabled);
+  button.onclick=async()=>{
+    try{
+      const access={origins:[pattern]};
+      const changed=enabled?await chrome.permissions.remove(access):await chrome.permissions.request(access);
+      if(changed)await showSiteAccess();
+      else show('未更改网站权限。',true);
+    }catch(e){show(e.message,true);}
+  };
+}
+showSiteAccess().catch(e=>show(e.message,true));

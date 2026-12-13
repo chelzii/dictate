@@ -19,13 +19,13 @@ globalThis.deliveries=[];
 globalThis.__mockDesktop=()=>{
   clearTimeout(reconnectTimer);
   nativePort={postMessage(m){
-    if(!['insert','history'].includes(m.type))return;
+    if(!['insert','history','retain'].includes(m.type))return;
     deliveries.push(m);
     if(m.type==='insert'){
       const p=nativePending.get(m.requestId);
       clearTimeout(p.timeout);
       nativePending.delete(m.requestId);
-      p.resolve({ok:!!m.target,error:m.target?undefined:'输入焦点已改变'});
+      p.resolve({ok:!!m.target || m.web,error:m.target || m.web?undefined:'输入焦点已改变'});
     }
   }};
 };`;
@@ -346,13 +346,61 @@ assert((await normalFinish).ok);
 assert.equal((await state()).lastTiming.outcome,'done');
 console.log('PASS recording watchdog removed before slow transcription completes');
 
+// Use a real hidden document. Focus emulation would mask cross-tab errors.
+const other=await tab('http://127.0.0.1:'+server.address().port+'/');
+await pause(150);
+await foreground.cdp.call('Emulation.setFocusEmulationEnabled',{enabled:false});
+async function switchWhileWaiting(){
+  const finish=desktop();
+  await pause(70);
+  await other.cdp.call('Page.bringToFront');
+  await evaluate(other.cdp,"area.value='别动';area.focus()");
+  await finish;
+  assert(await evaluate(foreground.cdp,'document.hidden && !document.hasFocus()'));
+  assert.equal(await evaluate(other.cdp,"area.value"),'别动');
+  assert(await evaluate(other.cdp,"document.hasFocus() && document.activeElement===area"));
+  assert.equal(await work('deliveries.filter(m=>m.type==="insert").at(-1).target'),null);
+}
 await resetBackend();
+await evaluate(foreground.cdp,"area.value='头尾';area.setSelectionRange(1,1)");
 assert((await desktop()).ok);
 assert.equal((await state()).dictationSession.desktopTabId,targetId);
-await backend.cdp.call('Page.bringToFront');
-await desktop();
-assert.equal(await work("deliveries.at(-1).target"),null);
-console.log('PASS desktop tab change with unchanged X11 focus blocks automatic paste');
+assert((await state()).dictationSession.targetDocumentId);
+await switchWhileWaiting();
+assert.equal(await evaluate(foreground.cdp,'area.value'),'头今天的工作已经完成。尾',JSON.stringify((await state()).lastStatus));
+console.log('PASS global F9 fills the hidden textarea at its caret without touching the active tab');
+
+await resetBackend();
+await evaluate(foreground.cdp,`editable.textContent='原文';editable.focus();
+  getSelection().collapse(editable.firstChild,2);`);
+assert((await desktop()).ok);
+await switchWhileWaiting();
+assert.equal(await evaluate(foreground.cdp,'editable.textContent'),'原文今天的工作已经完成。',(await state()).lastStatus);
+console.log('PASS contenteditable background delivery does not activate the old page');
+
+await resetBackend();
+assert((await desktop()).ok);
+await evaluate(foreground.cdp,"area.value='后续手改'");
+await switchWhileWaiting();
+assert.equal(await evaluate(foreground.cdp,'area.value'),'后续手改');
+assert.equal(await work("deliveries.at(-1).type"),'retain');
+assert.equal((await state()).lastTiming.outcome,'error');
+await resetBackend();
+assert((await desktop()).ok);
+await evaluate(foreground.cdp,"history.pushState({},'', '/other-thread')");
+await switchWhileWaiting();
+assert.equal(await evaluate(foreground.cdp,'area.value'),'');
+assert.equal(await work("deliveries.at(-1).type"),'retain');
+console.log('PASS background edits and same-document navigation retain F8 without unwanted insertion');
+
+await resetBackend();
+await evaluate(foreground.cdp,"area.blur()");
+assert((await desktop()).ok);
+assert.equal((await state()).dictationSession.targetDocumentId,undefined);
+await switchWhileWaiting();
+assert.equal((await state()).lastTiming.outcome,'error');
+await foreground.cdp.call('Emulation.setFocusEmulationEnabled',{enabled:true});
+console.log('PASS unbound editor never falls back to a paste on a different tab');
 
 await resetBackend();
 await browser.call('Browser.grantPermissions',{origin:'https://chatgpt.com',permissions:['audioCapture']});
@@ -395,6 +443,7 @@ assert.match(tooQuiet.error,/网页未返回文字.*8%/);
 assert.equal((await state()).lastTiming.inputAudio.issue,'lowVolume');
 await resetBackend();
 assert((await startMic(testDevice.label)).ok);
+await back('window.lateMs=2050');
 assert((await endWithLevel('quiet')).ok);
 assert.equal(await work('deliveries.at(-1).text'),'今天的工作已经完成。');
 console.log('PASS low volume explains empty results without rejecting a valid transcript');

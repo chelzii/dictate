@@ -4,6 +4,11 @@
 <p>在输入框中按 <kbd>F9</kbd> 开始 / 结束；听写中按 <kbd>F8</kbd> 取消，插入失败后按 <kbd>F8</kbd> 重试。</p>
 <div id="status" class="status">正在读取状态…</div>
 <p id="timing" class="hint"></p>
+<section id="backgroundAccess" hidden>
+<h2>切页后填回原输入框</h2>
+<p id="accessInfo" class="hint"></p>
+<button id="siteAccess" hidden>为此网站开启后台回填</button>
+</section>
 <div class="row"><button id="prepare">打开专用听写页</button><button id="bind" class="secondary">绑定当前 ChatGPT 页</button></div>
 <p class="hint">首次登录后，手动用一次听写并允许麦克风，再清空草稿。初始化完成后，日常听写无需切换页面。重启 Chrome 后会在下次 F9 自动恢复后台页。</p>
 <button id="cancel" class="secondary">取消 / 重置本次听写</button>
@@ -15,5 +20,5 @@
 <label>结束 / 确认听写按钮<input id="finishSelector" placeholder="留空使用自动识别"></label>
 <label>取消听写按钮<input id="cancelSelector" placeholder="留空使用自动识别"></label>
 <button id="saveSelectors" class="secondary">保存选择器</button></details>
-<p class="hint">本机服务通过粘贴填入网页和桌面软件的常规输入框；转写期间请保持原输入焦点。转写使用你的 ChatGPT 网页听写权限。</p>
+<p class="hint">支持后台回填的网页可以切到别的标签。请保留原网页、输入框和光标。桌面软件与未授权网站仍需保持焦点。转写使用你的 ChatGPT 网页听写权限。</p>
 <script src="popup.js"></script></body></html>

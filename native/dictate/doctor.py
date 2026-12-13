@@ -38,7 +38,9 @@ def environment_checks():
     except (OSError, subprocess.TimeoutExpired):
         gtk = False
     add('GTK3 / PyGObject', gtk, True, '请安装 python3-gi gir1.2-gtk-3.0。')
-    for command, detail in [('pw-record', '音量条与停顿自动结束需要 PipeWire。'),
+    for command, detail in [('pw-record', '按下即录、音量条与停顿自动结束需要 PipeWire。'),
+                            ('pw-cat', '按下即录需要 PipeWire 的虚拟麦克风。'),
+                            ('stdbuf', '按下即录需要 coreutils 的 stdbuf。'),
                             ('canberra-gtk-play', '提示音可选；安装 libcanberra-gtk3-bin。')]:
         add(command, shutil.which(command), False, detail)
     return checks

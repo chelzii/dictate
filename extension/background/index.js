@@ -99,7 +99,8 @@ function reportTiming(s,outcome,error){
   const t=s?.t;if(!t)return;
   const span=(a,b)=>t[a] && t[b]?t[b]-t[a]:undefined;
   const entry={at:new Date().toISOString(),outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
-    startupMs:span('key','recording'),openPageMs:span('opened','pageReady'),recordMs:span('recording','stopKey'),
+    startupMs:span('key','recording'),openPageMs:span('opened','pageReady'),recordMs:span(s.mic?'key':'recording','stopKey'),
+    ...(s.mic?{bufferedMic:true,drainMs:span('stopKey','finishClick')}:{}),
     startClickMs:span('key','startClick'),firstTextMs:span('finishClick','firstText'),
     elapsedMs:Date.now()-t.key,phase:s.phase,
     ...(t.startState?{startState:t.startState}:{}),
@@ -224,6 +225,7 @@ async function stopCapture(s){
 async function abort(s,message){
   const cancelled=message==='听写已取消。';
   if(s){
+    if(s.mic && s.backendDocumentId)await routeMic(s,s.clickedStart?'abort':'release').catch(()=>{});
     if(s.clickedStart && !closeRequested){
       try{
         if(!await stopCapture(s))message+=' 尚未确认停录，请检查原听写页。';
@@ -258,17 +260,63 @@ async function publishStatus(phase,status,ok=true,extra={}){
   try{nativePort?.postMessage({type:'status',phase,status,ok,...fields});}catch{}
   await chrome.storage.session.set({lastStatus:status});
 }
+// Select just this session's virtual source for the dedicated page's next audio request.
+// Chrome still handles getUserMedia permissions. No other tab or system default is changed.
+async function routeMic(s,action,expires=0){
+  const target={tabId:s.backendTabId,documentIds:[s.backendDocumentId]};
+  const [result]=await chrome.scripting.executeScript({target,world:'MAIN',args:[s.mic,action,expires],
+    func:async(name,action,expires)=>{
+      const media=navigator.mediaDevices;
+      const key='__dictateMic';
+      const route=media[key];
+      if(action==='check')return route?.name===name && route.selected;
+      if(action==='release' || action==='abort'){
+        if(route?.name!==name)return false;
+        route.cancelled=action==='abort';
+        // A delayed request must not open the physical microphone after F8.
+        if(!route.cancelled || route.selected)route.restore();
+        delete media[key];
+        return route.selected;
+      }
+      const device=(await media.enumerateDevices()).find(d=>d.kind==='audioinput' && d.label===name);
+      if(!device || Date.now()>=expires)return false;
+      const original=media.getUserMedia;
+      const selected={name,selected:false,restore(){
+        if(media.getUserMedia===capture)media.getUserMedia=original;
+      }};
+      async function capture(options){
+        if(!options?.audio || options.video)return original.call(this,options);
+        selected.restore();
+        if(selected.cancelled)throw new DOMException('已取消听写','AbortError');
+        const audio={...options.audio,deviceId:{exact:device.deviceId}};
+        delete audio.groupId;
+        const stream=await original.call(this,{...options,audio});
+        selected.selected=stream.getAudioTracks()[0]?.getSettings().deviceId===device.deviceId;
+        if(!selected.selected || selected.cancelled){
+          stream.getTracks().forEach(track=>track.stop());
+          throw Error('录音设备与本次听写不匹配');
+        }
+        return stream;
+      }
+      media[key]=selected;
+      media.getUserMedia=capture;
+      setTimeout(selected.restore,13000);
+      return true;
+    }});
+  return result?.result;
+}
+
 async function start(tab,desktopTarget,keyAt){
   const t={key:keyAt};
   const s={id:crypto.randomUUID(),phase:'starting',startedAt:Date.now(),t};
   if(desktopTarget){
-    s.sink='desktop';s.desktopTarget=desktopTarget;
+    s.sink='desktop';s.desktopTarget={window:desktopTarget.window,focus:desktopTarget.focus};s.mic=desktopTarget.mic;
     // X11 cannot distinguish tabs within a Chrome window. Save only the active tab ID.
     const win=await chrome.windows.getLastFocused().catch(()=>null);
     if(win?.focused)s.desktopTabId=(await chrome.tabs.query({windowId:win.id,active:true}))[0]?.id;
   }
   activeSession=s;
-  await publishStatus('starting','正在准备后台 ChatGPT 听写页，请等待录音提示。');
+  await publishStatus('starting',s.mic?'正在接入本机录音…':'正在准备后台 ChatGPT 听写页，请等待录音提示。');
   const config=await settings();
   const bound=(await chrome.storage.session.get('backendTabId')).backendTabId;
   const discarding=bound?await pendingDiscard(bound):null;
@@ -354,6 +402,14 @@ async function start(tab,desktopTarget,keyAt){
   if(cancelRequested)throw Error('听写已取消。');
   await toast(s,'正在启动 ChatGPT 后台听写…');
   s.backendDocumentId=initial.documentId;s.backendUserEdits=initial.userEdits;
+  if(s.mic){
+    const until=Date.now()+1500;
+    while(!await Promise.race([routeMic(s,'prepare',until),pause(1500),cancelSignal])){
+      checkCancelled();
+      if(Date.now()>=until)throw Error('网页看不到临时麦克风。请检查听写页麦克风授权，或右键关闭“按下即录”。');
+      await pause(50);
+    }
+  }
   checkCancelled();
   s.clickedStart=true;
   await page(s,'click','start',config.selectors,s.backendUserEdits);
@@ -363,6 +419,16 @@ async function start(tab,desktopTarget,keyAt){
     t.startState={start:st.start,finish:st.finish,cancel:st.cancel,editor:st.text!==null,visibility:st.visibility};
     return st.finish || st.cancel;
   },12000,'12 秒内未确认录音。请检查麦克风权限，下次 F9 将换页重试。',{starting:true});
+  if(s.mic){
+    // Some page versions display the stop button before the microphone promise resolves.
+    const until=Date.now()+2000;
+    while(!await routeMic(s,'check')){
+      checkCancelled();
+      if(Date.now()>=until)throw Error('网页未使用本次录音设备。请右键关闭“按下即录”后重试。');
+      await pause(40);
+    }
+    await routeMic(s,'release');
+  }
   checkCancelled();
   mark(s,'recording');
   const limitMs=await recordLimit();
@@ -370,8 +436,8 @@ async function start(tab,desktopTarget,keyAt){
   s.limitMs=limitMs;
   s.phase='recording';
   // The timer ends the recording on time; the alarm is a fallback if the worker was suspended.
-  clearTimeout(limitTimer);limitTimer=setTimeout(()=>autoFinish(s.id),limitMs);
-  await Promise.all([save(s),publishStatus('recording','现在可以讲话，按 F9 结束，F8 取消。',true,{limitMs}),badge('REC'),toast(s,'正在听写 · F9 结束 · F8 取消'),
+  clearTimeout(limitTimer);limitTimer=setTimeout(()=>autoFinish(s.id),limitMs+(s.mic?1000:0));
+  await Promise.all([save(s),publishStatus('recording','现在可以讲话，按 F9 结束，F8 取消。',true,{limitMs,mic:s.mic}),badge('REC'),toast(s,'正在听写 · F9 结束 · F8 取消'),
     chrome.alarms.create(watchdog(s.id),{delayInMinutes:Math.max(.5,limitMs/60000+.5)})]);
   checkCancelled();
 }
@@ -385,7 +451,7 @@ async function finish(s,keyAt,reason){
   const clicking=page(s,'click','finish',selectors,s.backendUserEdits).then(()=>mark(s,'finishClick'));
   const detail=reason==='limit'?`已到 ${Math.round(s.limitMs/60000)} 分钟上限，自动结束并转写`:undefined;
   if(reason)(s.t??={}).autoFinish=reason;
-  await Promise.all([clicking,chrome.alarms.clear(watchdog(s.id)),save(s),publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail}),badge('…'),toast(s,'ChatGPT 正在转写…')]);
+  await Promise.all([chrome.alarms.clear(watchdog(s.id)),save(s),clicking.then(()=>publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail})),badge('…'),toast(s,'ChatGPT 正在转写…')]);
   const ready=st=>st.start && !st.finish && !st.cancel && (st.text || '').trim();
   const timeout='转写等待超时。请查看原听写页，若已有文字，可手动复制。';
   const empty='网页未返回文字。请检查原听写页和麦克风，下次 F9 将换页重试。';
@@ -517,6 +583,7 @@ async function run(action,tab,desktopTarget,keyAt=Date.now(),reason){
       }
       return {ok:true};
     }
+    if(action==='finish-mic' && (!s?.mic || s.mic!==desktopTarget?.finishMic || s.phase!=='recording'))return {ok:false};
     if(s?.phase==='recording')await finish(s,keyAt,reason);
     else if(s)throw Error('上次任务尚未完成，请点击取消，再重新开始。');
     else await start(tab,desktopTarget,keyAt);
@@ -653,7 +720,7 @@ function connectNative(){
     Promise.all([chrome.storage.local.get('dictationSleeping'),session()]).then(([state,s])=>{
       if(nativePort!==port)return;
       closeRequested=!!state.dictationSleeping;
-      const mode={type:'mode',sleeping:closeRequested,version:chrome.runtime.getManifest().version};
+      const mode={type:'mode',sleeping:closeRequested,version:chrome.runtime.getManifest().version,bufferedMic:true};
       if(s?.phase==='recording'){
         Object.assign(mode,{phase:s.phase,limitMs:s.limitMs,elapsedMs:Math.max(0,Date.now()-s.t.recording)});
       }else if(s?.phase==='transcribing' && busy)mode.phase=s.phase;
@@ -664,6 +731,11 @@ function connectNative(){
       if(nativePort===port)nativePort=null;
       for(const pending of nativePending.values()){clearTimeout(pending.timeout);pending.reject(Error(error));}
       nativePending.clear();scheduleReconnect();
+      // A disconnected local relay cannot resume the same audio stream.
+      if(activeSession?.mic && activeSession.phase==='starting')requestCancel();
+      else if(!busy)session().then(s=>{
+        if(!busy && s?.mic && s.phase==='recording')return run('cancel');
+      }).catch(()=>{});
     });
     port.onMessage.addListener(message=>{
       if(message.type==='hello'){reconnectDelay=1000;configuredLimitMs=0;chrome.alarms.clear(RECONNECT_ALARM);return;}
@@ -681,8 +753,10 @@ function connectNative(){
       }
       if(message.type!=='desktop-command' || !['toggle','cancel','sleep','open-backend'].includes(message.action))return;
       (async()=>{
-        const result=message.action==='sleep'?await sleepDictation():message.action==='open-backend'?await openBackend():await resumeAndRun(message.action,null,message.target,message.keyAt);
-        port.postMessage({type:'command-result',requestId:message.requestId,action:message.action,...result});
+        const dest=message.mic?{...message.target,mic:message.mic}:message.target;
+        const result=message.finishMic?await run('finish-mic',null,{finishMic:message.finishMic},message.keyAt,message.reason):
+          message.action==='sleep'?await sleepDictation():message.action==='open-backend'?await openBackend():await resumeAndRun(message.action,null,dest,message.keyAt);
+        port.postMessage({type:'command-result',requestId:message.requestId,action:message.action,mic:message.mic || message.finishMic,...result});
       })().catch(()=>{});
     });
   }catch{nativePort=null;scheduleReconnect();}

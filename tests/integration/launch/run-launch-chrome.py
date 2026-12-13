@@ -29,6 +29,9 @@ WORK = Path(tempfile.mkdtemp(prefix='dictation-launch-test-'))
 PROFILE, CACHE, CONFIG = WORK / 'profile', WORK / 'cache', WORK / 'config'
 for p in [PROFILE / 'NativeMessagingHosts', CACHE, CONFIG]:
     p.mkdir(parents=True)
+# This test replays F9 without an audio fixture. Never open the real system microphone.
+(CONFIG / 'chatgpt-dictation').mkdir()
+(CONFIG / 'chatgpt-dictation/settings.json').write_text('{"instantMic":false}')
 DISPLAY = ':' + str(next(n for n in range(7, 60) if not Path(f'/tmp/.X{n}-lock').exists()))
 PORT = '9333'
 EXTENSION_ID = os.environ.get('DICTATION_EXTENSION_ID') or hashlib.sha256(str(EXTENSION).encode()).hexdigest()[:32].translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))

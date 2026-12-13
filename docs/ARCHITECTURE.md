@@ -7,6 +7,8 @@ flowchart LR
     D <--> B[Native Messaging bridge]
     B <--> E[Chrome 扩展]
     E <--> C[后台 ChatGPT 专用页面]
+    D --> M[录音期间的 PipeWire 虚拟麦克风]
+    M --> C
     D --> P[X11 焦点检查与剪贴板粘贴]
     P --> I[目标输入框]
 ```
@@ -19,7 +21,7 @@ flowchart LR
 - native/dictate/daemon.py：单事件循环与会话协调。
 - native/dictate/hotkeys.py：按键默认值及目标焦点规则。
 - native/dictate/clipboard.py：纯文本剪贴板访问。
-- native/dictate/audio.py：可选的音量检测。
+- native/dictate/audio.py：F9 触发的系统麦克风采集、内存队列、临时 PipeWire 输入源及传统模式音量检测。
 - native/dictate/panel.py、overlay.py：悬浮窗进程及 GTK UI。
 - native/dictate/config.py：共享运行路径和默认配置。
 - native/dictate/protocol.py、bridge.py：JSON 行和 Chrome 长度前缀消息。
@@ -32,5 +34,7 @@ F9 开始时记录 X11 目标，结束后检查窗口和焦点再粘贴。听写
 本轮保持现有事件循环和听写状态机，拆出边界清晰的功能。后续仍可分解后台 JS 和 daemon 中的协调逻辑；不把目录整理视为全面重写。
 
 ## 通信
+
+本机按下即录模式下，F9 启动 pw-record 和临时 Audio/Source 节点，扩展只在本次绑定的网页文档内为一次音频请求指定设备，沿用 Chrome 的权限检查。收到同名设备就绪确认后按序送入 PCM。再次 F9 停止采集，音频队列排空后才发送结束命令。原始音频不通过 Native Messaging。等待接入最长约 95 秒，取消、断连或出错会清空内存并释放音频进程。
 
 Chrome 到 bridge 使用 4 字节小端长度前缀 JSON；bridge、daemon、panel 使用 UTF-8 JSON 行。协议沿用既有 desktop-command、状态、插入及菜单消息。进一步版本化与状态机契约测试列入后续路线图。

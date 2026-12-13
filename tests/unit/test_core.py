@@ -12,6 +12,8 @@ from unittest.mock import Mock, patch
 from dictate.protocol import Lines
 from dictate.hotkeys import same_target
 from dictate.daemon import Daemon
+from dictate.audio import BufferedMic, Meter
+from Xlib import X
 from dictate import install, doctor
 
 
@@ -86,6 +88,18 @@ class PendingInsertTests(unittest.TestCase):
         daemon.send_bridge.assert_called_once_with({
             'type': 'insert-result', 'requestId': '7', 'ok': False, 'error': '输入焦点已改变'})
 
+    @patch('dictate.daemon.set_clipboard')
+    def test_recent_menu_and_pending_copy_survive_late_history(self, copy):
+        daemon = self.daemon()
+        daemon.push_menu = Mock()
+        daemon.remember('目标')
+        entry_id = daemon.history[0]['id']
+        daemon.remember('迟到的结果', 'cancelled')
+        daemon.on_panel({'action':'copy', 'id':entry_id})
+        copy.assert_called_once_with('目标')
+        daemon.on_panel({'action':'copy'})
+        copy.assert_called_with('保留的转写')
+
     def test_f8_retries_pending_result_instead_of_sending_cancel(self):
         daemon = self.daemon()
         target = {'window': 1, 'focus': 2}
@@ -131,6 +145,169 @@ class PendingInsertTests(unittest.TestCase):
         daemon.on_status({'phase': 'starting', 'status': '正在启动'})
 
         self.assertIsNone(daemon.pending_insert)
+
+
+class DesktopRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.d = Daemon.__new__(Daemon)
+        d = self.d
+        d.settings = {'sleeping': False, 'autoStopOnPause': True}
+        d.record, d.show, d.save_settings, d.command = Mock(), Mock(), Mock(), Mock()
+        d.root, d.d, d.panel, d.cancel_code = Mock(), Mock(), Mock(), 8
+        d.extension_ready = d.closing = False
+        d.meter = Mock()
+        d.restore = None
+        self.target = {'window': 1, 'focus': 2}
+        d.focus = Mock(return_value=self.target)
+
+    def test_f9_starts_on_press_ignores_repeats(self):
+        d = self.d
+        d.f9_held, d.f9_released = False, None
+        d.codes, d.on_key = {9:'toggle'}, Mock()
+        def events(*pairs):
+            d.d.pending_events.side_effect = [True]*len(pairs) + [False]
+            d.d.next_event.side_effect = [Mock(type=t, time=ts, detail=9) for t, ts in pairs]
+            d.on_x_events()
+        events((X.KeyPress, 7))
+        d.on_key.assert_called_once_with('toggle')
+        events((X.KeyRelease, 99), (X.KeyPress, 99), (X.KeyPress, 125), (X.KeyRelease, 130))
+        d.on_key.assert_called_once_with('toggle')
+        events((X.KeyPress, 200))
+        self.assertEqual(d.on_key.call_count, 2)
+
+    @patch.object(BufferedMic, 'open')
+    def test_short_phrase_ends_before_page_is_ready(self, start):
+        d = self.d
+        d.extension_ready = d.supports_mic = True
+        d.settings['instantMic'] = True
+        d.phase, d.recording, d.pending = 'idle', None, None
+        mic = start.return_value
+        mic.name, mic.stop_at, mic.sent_stop = 'Dictate-test', None, False
+        d.on_key('toggle', key_at=123)
+        start.assert_called_once_with(123)
+        d.command.assert_called_once_with('toggle', target=self.target, keyAt=123000, mic=mic.name)
+        d.on_key('toggle', key_at=123.25)
+        mic.finish.assert_called_once_with(123.25, None)
+        mic.stop_reason = None
+        mic.stop_at, mic.data, mic.ready = 123.25, b'pcm', True
+        d.pump_mic([], [])
+        self.assertEqual(d.command.call_count, 1)
+        mic.data = b''
+        d.pump_mic([], [])
+        d.pump_mic([], [])
+        self.assertEqual(d.command.call_count, 2)
+        d.command.assert_called_with('toggle', keyAt=123250, finishMic=mic.name, reason=None)
+        d.close_mic()
+        mic.close.assert_called_once()
+
+    def test_cancel_discards_queued_audio_and_command(self):
+        d = self.d
+        d.live = mic = Mock()
+        d.pending = {'action':'toggle'}
+        d.on_key('cancel')
+        mic.close.assert_called_once()
+        self.assertIsNone(d.pending)
+        self.assertIsNone(d.live)
+        d.command.assert_not_called()
+
+    @patch('dictate.audio.subprocess.Popen')
+    def test_audio_is_queued_once_in_order_then_padded_and_cleared(self, launch):
+        capture, output = Mock(), Mock()
+        launch.side_effect = [capture, output]
+        with patch('os.set_blocking'):
+            mic = BufferedMic('fixture', 'Dictate-test', 0)
+        with patch('os.read', side_effect=[b'ab'*2500, b'cd'*300]):
+            mic.read()
+            self.assertIsNone(mic.writer())
+            mic.play()
+            mic.read()
+        capture.communicate.return_value = (b'ef'*200, None)
+        mic.finish(1)
+        capture.kill.assert_called_once()
+        self.assertIsNone(mic.fileno())
+        actual = bytearray()
+        def partial_write(_, buf):
+            actual.extend(buf[:900])
+            return min(len(buf), 900)
+        with patch('os.write', side_effect=partial_write):
+            while mic.writer() is not None:
+                mic.write()
+        self.assertEqual(actual.strip(b'\0'), b'ab'*2500+b'cd'*300+b'ef'*200)
+        self.assertTrue(actual.endswith(bytes(4000)))
+        mic.close()
+        output.kill.assert_called_once()
+        self.assertFalse(mic.data)
+
+    def test_sleep_cancels_pending_wake(self):
+        d = self.d
+        d.pending = dict(action='toggle', target=self.target, deadline=90, launchedAt=1)
+        d.on_panel({'action': 'sleep'})
+        d.on_bridge({'type': 'mode', 'sleeping': False})
+        self.assertTrue(d.sleeping)
+        self.assertIsNone(d.pending)
+        d.command.assert_called_once_with('sleep')
+
+    def test_reconnect_preserves_elapsed_time(self):
+        d = self.d
+        d.pending = d.pending_insert = None
+        d.phase = 'error'
+        d.grab = Mock()
+        with patch('dictate.daemon.time.monotonic', return_value=100):
+            d.on_bridge({'type':'mode', 'phase':'recording', 'elapsedMs':12000, 'limitMs':90000})
+        self.assertEqual(d.recording['start'], 88)
+        self.assertEqual(d.recording['limit'], 90)
+
+    def test_meter_restarts_after_eof_on_same_source(self):
+        m = Meter()
+        m._chrome_source = Mock(return_value='same-mic')
+        m._start = Mock()
+        m.refresh()
+        m.proc = Mock()
+        with patch('dictate.audio.os.read', return_value=b''):
+            m.read()
+        m.refresh()
+        self.assertEqual(m._start.call_count, 2)
+
+    @patch('dictate.daemon.time.monotonic')
+    def test_pause_needs_actual_samples_and_stops_once(self, now):
+        d = self.d
+        now.return_value = 1
+        d.start_recording(480000)
+        d.on_level(0.3)
+        now.return_value = 5
+        d.recording_tick()
+        d.on_level(0)
+        d.recording_tick()
+        d.command.assert_not_called()
+        d.on_level(0.3)
+        for i in range(1, 9):
+            now.return_value = 5 + i / 2
+            d.on_level(0)
+            d.recording_tick()
+        d.command.assert_called_once()
+
+    @patch('dictate.daemon.xtest.fake_input')
+    @patch('dictate.daemon.set_clipboard')
+    @patch('dictate.daemon.get_clipboard', side_effect=[b'original', b'first', b'copied'])
+    def test_overlapping_pastes_and_manual_copy(self, get, put, send):
+        d = self.d
+        d.paste('first', self.target)
+        d.paste('second', self.target)
+        self.assertEqual(d.restore[2], b'original')
+        with patch('dictate.daemon.time.monotonic', return_value=d.restore[0]+1), patch('subprocess.run') as run:
+            d.restore_clipboard()
+            run.assert_not_called()
+        self.assertIsNone(d.restore)
+
+    @patch('dictate.daemon.xtest.fake_input')
+    @patch('dictate.daemon.set_clipboard')
+    @patch('dictate.daemon.get_clipboard', return_value=b'original')
+    def test_late_focus_change_still_schedules_restore(self, get, put, send):
+        self.d.focus.side_effect = [self.target, self.target, {'window':2, 'focus':2}]
+        with self.assertRaises(ValueError):
+            self.d.paste('first', self.target)
+        send.assert_not_called()
+        self.assertEqual(self.d.restore[2], b'original')
 
 
 class InstallerTests(unittest.TestCase):

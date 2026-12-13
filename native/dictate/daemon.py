@@ -30,7 +30,7 @@ from .config import (ACTIVE_PHASES, CACHE, CHROME_COMMAND, CHROME_PROFILE, CHROM
 from .clipboard import get_clipboard, set_clipboard
 from .protocol import Lines
 from .panel import Panel
-from .audio import Meter
+from .audio import BufferedMic, Meter
 from .hotkeys import KEYS, LOCK_MASKS, same_target
 
 def debug(*parts):
@@ -69,6 +69,10 @@ def chrome_running():
 
 
 class Daemon:
+    live = None
+    supports_mic = False
+    mic_failure = None
+
     def __init__(self):
         CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
         CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -98,6 +102,8 @@ class Daemon:
         self.active_atom = self.d.intern_atom('_NET_ACTIVE_WINDOW')
         self.codes = {self.d.keysym_to_keycode(XK.string_to_keysym(name)): action for name, action in KEYS.items()}
         self.cancel_code = next(code for code, action in self.codes.items() if action == 'cancel')
+        self.f9_held = False
+        self.f9_released = None
         self.timings = CACHE / 'timings.jsonl'
         self.grab_retry = None       # monotonic time of the next attempt while F9/F8 are taken
 
@@ -151,6 +157,7 @@ class Daemon:
         self.settings['sleeping'] = value
         self.save_settings()
         if value:
+            self.close_mic()
             self.pending = None
             self.phase = 'sleeping'
             self.root.ungrab_key(self.cancel_code, X.AnyModifier)
@@ -186,18 +193,30 @@ class Daemon:
     def on_x_events(self):
         while self.d.pending_events():
             event = self.d.next_event()
-            # Act on release so F9 is no longer held when a short result is pasted. Holding a
-            # key makes X send repeated release/press pairs while it stays down: ignore those.
             if event.type not in (X.KeyPress, X.KeyRelease) or event.detail not in self.codes:
                 continue
-            down = self.key_down(event.detail) if event.type == X.KeyRelease else None
-            debug('key', 'press' if event.type == X.KeyPress else 'release', event.detail, event.time, 'down' if down else '')
-            if event.type != X.KeyRelease or down:
+            if event.detail == self.cancel_code:
+                # Retry uses Ctrl+V and must wait for the passive F8 grab to end.
+                if event.type == X.KeyRelease and not self.key_down(event.detail):
+                    self.on_key('cancel')
                 continue
-            self.on_key(self.codes[event.detail])
+            # X11 auto-repeat synthesizes a release and press with the same timestamp.
+            if event.type == X.KeyRelease:
+                self.f9_held = False
+                self.f9_released = event.time
+                continue
+            if not self.f9_held and event.time != self.f9_released:
+                self.on_key('toggle')
+            self.f9_held = True
 
     def on_key(self, action, key_at=None):
         key_at = key_at or time.time()
+        start = action == 'toggle' and self.phase not in ACTIVE_PHASES and not self.live
+        if start and not self.closing and self.settings.get('instantMic') and (not self.extension_ready or self.supports_mic):
+            try:
+                self.live = BufferedMic.open(key_at)
+            except OSError:
+                self.live = None  # PipeWire unavailable: normal browser capture still works.
         target = self.focus()
         self.record(lastKey='F9' if action == 'toggle' else 'F8', lastKeyAt=key_at, lastKeyTarget=target)
         if self.closing:
@@ -206,6 +225,11 @@ class Daemon:
             if action == 'cancel':
                 return
             self.set_sleep(False)
+        if action == 'cancel':
+            self.close_mic()
+        elif self.live and not start:
+            self.finish_mic(key_at)
+            return
         if action == 'cancel' and self.pending:
             self.pending = None
             self.record(pending=None)
@@ -214,17 +238,23 @@ class Daemon:
         if action == 'cancel' and self.pending_insert is not None and self.phase not in ACTIVE_PHASES:
             self.retry_pending_insert(target)
             return
+        fields = {'target': target, 'keyAt': int(key_at * 1000)}
+        if start:
+            self.pending_insert = None
+            self.mic_failure = None
+            self.record(firstAudioMs=None, bufferedMic=bool(self.live), pendingInsert=False)
+            if self.live:
+                fields['mic'] = self.live.name
+                self.show('starting', detail='正在打开本机麦克风…')
         if not self.extension_ready:
             if action == 'toggle':
-                self.connect_chrome({'action': 'toggle', 'target': target, 'keyAt': int(key_at * 1000)})
+                self.connect_chrome({'action': 'toggle', **fields})
             return
-        if action == 'toggle' and self.phase in ['idle', 'done', 'cancelled', 'error', 'sleeping']:
-            # A new dictation supersedes an older result that was waiting to be reinserted.
-            self.pending_insert = None
+        if start and not self.live:
             self.show('starting', '正在准备后台 ChatGPT 听写页。')
         elif action == 'toggle' and self.phase == 'recording':
             self.show('transcribing', 'F8 可以取消等待。')
-        self.command(action, target=target, keyAt=int(key_at * 1000))
+        self.command(action, **fields)
 
     def command(self, action, **fields):
         debug('command', action, fields.get('keyAt'))
@@ -303,6 +333,7 @@ class Daemon:
                 subprocess.Popen(CHROME_COMMAND, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             except OSError as e:
+                self.close_mic()
                 self.show('error', f'无法启动 Chrome：{e}')
                 return
         self.pending = {**command, 'deadline': time.monotonic() + timeout, 'launchedAt': time.time()}
@@ -331,6 +362,7 @@ class Daemon:
         self.send_bridge({'type': 'hello'})
 
     def drop_bridge(self):
+        self.close_mic()
         if self.bridge:
             self.bridge.close()
         self.bridge, self.extension_ready = None, False
@@ -357,6 +389,10 @@ class Daemon:
         debug('from-extension', kind, message.get('phase', ''), message.get('action', ''))
         if kind == 'mode':
             self.extension_ready = True
+            self.supports_mic = bool(message.get('bufferedMic'))
+            if self.pending and not self.supports_mic:
+                self.pending.pop('mic', None)
+                self.close_mic()
             self.record(extensionVersion=message.get('version'))
             # Test-only knob: a shorter recording limit from settings.json.
             if self.settings.get('recordLimitMs'):
@@ -383,6 +419,10 @@ class Daemon:
             self.closing = False
             self.record(phase='error', status=message.get('error'))
             self.show('error', message.get('error', '关闭未完成，请重试。'))
+        elif kind == 'command-result' and message.get('action') == 'toggle' and not message.get('ok'):
+            if self.live and message.get('mic') == self.live.name:
+                self.close_mic()
+                self.show('error', message.get('error', '网页未接入本次录音。'))
         elif kind == 'status':
             self.on_status(message)
         elif kind == 'progress' and self.phase == 'transcribing':
@@ -411,6 +451,10 @@ class Daemon:
 
     def on_status(self, message):
         phase = message.get('phase', 'idle')
+        if self.mic_failure and phase in ('cancelled', 'error'):
+            phase = 'error'
+            message = {'phase':phase, 'status':self.mic_failure, 'ok':False}
+            self.mic_failure = None
         if phase == 'sleeping':
             self.set_sleep(True)
             return
@@ -418,15 +462,26 @@ class Daemon:
             return
         if phase == 'starting':
             self.pending_insert = None
+        if phase not in ('starting', 'recording'):
+            self.close_mic()
+        if self.live and phase == 'recording' and not self.live.ready:
+            if message.get('mic') != self.live.name:
+                self.close_mic()
+            else:
+                self.live.play()
+                message['elapsedMs'] = int((time.monotonic() - self.live.started)*1000)
         previous, self.phase = self.phase, phase
         self.record(phase=phase, status=message.get('status'), lastCommandOk=message.get('ok'),
                     pendingInsert=self.pending_insert is not None)
         if phase == 'recording' and previous != 'recording':
-            self.start_recording(message.get('limitMs') or 480000)
-            if message.get('elapsedMs'):
-                self.recording['start'] -= message['elapsedMs'] / 1000
+            if self.live and self.recording:
+                self.recording['limit'] = (message.get('limitMs') or 480000) / 1000
             else:
-                self.sound('start')
+                self.start_recording(message.get('limitMs') or 480000)
+                if message.get('elapsedMs'):
+                    self.recording['start'] -= message['elapsedMs'] / 1000
+                elif not self.live:
+                    self.sound('start')
         elif phase != 'recording' and previous == 'recording':
             self.stop_recording()
         if phase == 'done':
@@ -439,10 +494,19 @@ class Daemon:
         elif extra.get('fix') == 'copy':
             # No desktop transcript to copy (e.g. failed web-only insertion).
             extra.pop('fix')
-        self.show(phase, message.get('status', ''), **extra)
+        if self.live and self.live.stop_at is not None:
+            self.show('transcribing', detail='已停录，正在送完已录声音…')
+        elif self.live and phase == 'starting' and self.live.first_ms is not None:
+            self.show('recording')
+        else:
+            if self.live and phase == 'recording':
+                extra['detail'] = ''
+            self.show(phase, message.get('status', ''), **extra)
 
     def log_timing(self, entry):
         # Per-dictation latency breakdown from the extension; keep the newest 500 entries.
+        if entry.get('bufferedMic'):
+            entry['firstAudioMs'] = self.status.get('firstAudioMs')
         try:
             with self.timings.open('a') as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + '\n')
@@ -453,6 +517,51 @@ class Daemon:
             pass
 
     # ---- recording: meter, silence and limit ---------------------------------------------------
+    def close_mic(self):
+        if self.live:
+            self.live.close()
+            self.live = None
+            self.stop_recording()
+
+    def finish_mic(self, key_at, reason=None):
+        if self.live.stop_at is None:
+            self.live.finish(key_at, reason)
+            self.show('transcribing', detail='已停录，正在送完已录声音…')
+
+    def pump_mic(self, readable, writable):
+        mic = self.live
+        if not mic:
+            return
+        try:
+            if mic.fileno() in readable:
+                first = mic.first_ms is None
+                level = mic.read()
+                if first:
+                    self.record(firstAudioMs=mic.first_ms)
+                    if not self.recording:
+                        self.start_recording(480000)
+                        self.recording['start'] = mic.started
+                    if not mic.ready:
+                        self.show('recording')
+                    self.sound('start')
+                self.on_level(level)
+            if mic.writer() in writable:
+                mic.write()
+            mic.check()
+        except OSError as error:
+            self.close_mic()
+            self.pending = None
+            message = f'本机收音中断：{error}。可在右键菜单关闭“按下即录”。'
+            if self.extension_ready:
+                self.mic_failure = message
+                self.command('cancel')
+            else:
+                self.on_status({'phase':'error', 'status':message, 'ok':False})
+            return
+        if mic.ready and mic.stop_at is not None and not mic.data and not mic.sent_stop:
+            mic.sent_stop = True
+            self.command('toggle', keyAt=int(mic.stop_at * 1000), finishMic=mic.name, reason=mic.stop_reason)
+
     def start_recording(self, limit_ms):
         now = time.monotonic()
         self.recording = {'start': now, 'limit': limit_ms / 1000, 'voice': False, 'lastVoice': None,
@@ -484,11 +593,16 @@ class Daemon:
         if rec is None:
             return
         now = time.monotonic()
-        if now >= rec['nextRefresh']:
+        if self.live and self.live.stop_at is not None:
+            return
+        if not self.live and now >= rec['nextRefresh']:
             # Chrome's capture stream can appear late or move to another device.
             rec['nextRefresh'] = now + 1.5
             self.meter.refresh()
         elapsed = now - rec['start']
+        if self.live and not self.live.ready and elapsed > .6 and not rec.get('waiting'):
+            rec['waiting'] = True
+            self.show('recording', detail='本机录音中，正在连接听写页…')
         fresh = rec['lastSample'] is not None and now - rec['lastSample'] < 1
         if fresh and not rec['voice'] and elapsed > SILENCE_WARNING_S and not rec['silentWarned']:
             rec['silentWarned'] = True
@@ -497,7 +611,12 @@ class Daemon:
                 and not rec['pauseStopped'] and rec['lastSample'] - rec['lastVoice'] >= PAUSE_STOP_S):
             rec['pauseStopped'] = True
             self.show('transcribing', '检测到停顿，自动结束。', detail='检测到停顿，自动结束并转写')
-            self.command('toggle', target=self.focus(), keyAt=int(time.time() * 1000))
+            if self.live:
+                self.finish_mic(time.time(), 'pause')
+            else:
+                self.command('toggle', target=self.focus(), keyAt=int(time.time() * 1000))
+        if self.live and elapsed >= rec['limit']:
+            self.finish_mic(time.time(), 'limit')
         if rec['limit'] - elapsed <= LIMIT_WARNING_S and not rec['limitWarned']:
             rec['limitWarned'] = True
             self.sound('warning')
@@ -509,6 +628,7 @@ class Daemon:
             if self.closing or self.sleeping:
                 return
             self.pending = None
+            self.close_mic()
             if self.extension_ready:
                 self.closing = True
                 self.record(phase='closing')
@@ -543,7 +663,7 @@ class Daemon:
         deadlines = [self.restore[0]] if self.restore else []
         if self.pending:
             deadlines.append(self.pending['deadline'])
-        if self.recording:
+        if self.recording or self.live:
             deadlines.append(time.monotonic() + 0.5)
         if self.grab_retry is not None:
             deadlines.append(self.grab_retry)
@@ -576,7 +696,11 @@ class Daemon:
                              ('panel', self.panel.fileno()), ('meter', self.meter.fileno())]:
                 if fd is not None:
                     sources[fd] = name
-            ready, _, _ = select.select(list(sources), [], [], self.timeout())
+            writer = self.live.writer() if self.live else None
+            if self.live and self.live.fileno() is not None:
+                sources[self.live.fileno()] = 'capture'
+            ready, writable, _ = select.select(list(sources), [writer] if writer is not None else [], [], self.timeout())
+            self.pump_mic(ready, writable)
             for fd in ready:
                 kind = sources[fd]
                 if kind == 'server':
@@ -604,10 +728,12 @@ class Daemon:
                 self.grab_keys()
             if self.pending and time.monotonic() > self.pending['deadline']:
                 self.pending = None
+                self.close_mic()
                 self.record(pending=None)
                 self.show('error', 'Chrome 扩展没有连接上。请确认扩展已启用，然后再按 F9。')
 
     def shutdown(self):
+        self.close_mic()
         for code in self.codes:
             for mask in LOCK_MASKS:
                 self.root.ungrab_key(code, mask)

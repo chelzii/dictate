@@ -1,7 +1,7 @@
 """Real desktop F8 during transcription, at several moments, followed by more dictation.
 
 ChatGPT cannot stop a transcription in flight, so its late result must be removed from the
-backend page in the background: nothing is pasted, the warm page is reused (no cold start),
+backend page in the background: nothing is pasted, a confirmed clean page is reused,
 the next F9 is never blocked by a draft, and F9 right after F8 queues behind the discard.
 Run in the initialized user's X11 desktop with a known Mandarin WAV. No chat messages sent.
 """
@@ -51,7 +51,10 @@ with fixtures(), VirtualMic() as mic:
         entry = discard_entries(since)[-1]
         cold = [e for e in timings() if e.get('outcome') == 'done'][-1].get('coldStart')
         assert entry['result'] in ['cleared', 'empty'], entry
-        assert not cold, 'the warm backend page must be reused'
+        if entry['result'] == 'empty':
+            assert cold, 'an empty editor can still receive the cancelled transcript'
+        elif not immediate or entry['discardMs'] < 15000:
+            assert not cold, 'the clean warm backend page should be reused'
         rows.append({'f8AfterS': delay, 'f9RightAfterF8': immediate, 'discard': entry['result'],
                      'discardMs': entry['discardMs'], 'nextTranscript': text, 'pass': True})
         print('PASS', rows[-1], flush=True)

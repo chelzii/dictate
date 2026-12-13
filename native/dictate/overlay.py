@@ -277,9 +277,9 @@ class Capsule:
             entry.connect('activate', lambda *_: callback())
             self.menu.append(entry)
 
-        def check(label, key):
+        def check(label, key, default=False):
             entry = Gtk.CheckMenuItem(label=label)
-            entry.set_active(bool(self.settings.get(key)))
+            entry.set_active(bool(self.settings.get(key, default)))
             entry.connect('toggled', lambda e: send({'action': 'setting', 'key': key, 'value': e.get_active()}))
             self.menu.append(entry)
 
@@ -302,6 +302,7 @@ class Capsule:
         self.menu.append(Gtk.SeparatorMenuItem())
         check('空闲时自动隐藏', 'autoHide')
         check('提示音', 'sounds')
+        check('按下即录（系统默认麦克风）', 'instantMic', True)
         check('停顿 3 秒自动结束', 'autoStopOnPause')
         self.menu.append(Gtk.SeparatorMenuItem())
         item('关闭听写', self.close_dictation)

@@ -1,0 +1,141 @@
+"""GTK docking regression: private Xvfb display, cache, pointer and keyboard focus."""
+import json
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from Xlib import X, display
+from Xlib.ext import xtest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def check(screen, cache):
+    env = dict(os.environ, DISPLAY=screen, GDK_BACKEND='x11', GDK_SCALE='1',
+               XDG_CACHE_HOME=str(cache), PYTHONPATH=str(ROOT / 'native'))
+    hud = cache / 'chatgpt-dictation/hud-status.json'
+    d = display.Display(screen)
+    root = d.screen().root
+    target = root.create_window(200, 200, 40, 40, 0, X.CopyFromParent)
+    target.map()
+    target.set_input_focus(X.RevertToParent, X.CurrentTime)
+    d.sync()
+
+    def launch():
+        hud.unlink(missing_ok=True)
+        proc = subprocess.Popen(['/usr/bin/python3', '-m', 'dictate.overlay'], env=env,
+                                stdin=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if hud.exists() and json.loads(hud.read_text())['shown']:
+                time.sleep(.3)
+                for win in root.query_tree().children:
+                    title = win.get_full_property(d.intern_atom('_NET_WM_NAME'), X.AnyPropertyType)
+                    if title and bytes(title.value).decode() == '后台听写状态':
+                        return proc, win
+            time.sleep(.03)
+        proc.terminate()
+        raise AssertionError('overlay did not appear')
+
+    def update(phase, **fields):
+        print(json.dumps(dict(phase=phase, **fields)), file=proc.stdin, flush=True)
+        time.sleep(.3)
+
+    def drag(to=None):
+        g = win.get_geometry()
+        x, y = g.x + g.width // 2, g.y + g.height // 2
+        xtest.fake_input(d, X.MotionNotify, x=x, y=y)
+        xtest.fake_input(d, X.ButtonPress, 1)
+        d.sync()
+        if to:
+            for i in range(1, 6):
+                xtest.fake_input(d, X.MotionNotify, x=x + (to[0]-x)*i//5, y=y + (to[1]-y)*i//5)
+                d.sync()
+                time.sleep(.02)
+        xtest.fake_input(d, X.ButtonRelease, 1)
+        d.sync()
+        time.sleep(.35)
+
+    def verify(side, folded):
+        state = json.loads(hud.read_text())
+        g = win.get_geometry()
+        assert state['edge'] == side and state['folded'] == folded, state
+        assert state['position'] == dict(x=g.x, y=g.y), (state, g)
+        assert g.x >= 0 and g.y >= 0 and g.x + g.width <= 1200 and g.y + g.height <= 800, g
+        if side:
+            assert dict(left=g.x, right=1200-g.x-g.width, top=g.y, bottom=800-g.y-g.height)[side] == 0, g
+        if folded:
+            assert (g.width, g.height) == ((12, 52) if side in ('left', 'right') else (52, 12)), g
+        else:
+            assert g.width >= 236, g
+        assert d.get_input_focus().focus.id == target.id
+        return g.x, g.y
+
+    proc, win = launch()
+    try:
+        verify(None, False)
+        for side, point in [('left', (1, 400)), ('top', (500, 1)),
+                            ('right', (1199, 300)), ('bottom', (680, 799))]:
+            drag(point)
+            anchor = verify(side, True)
+            update('starting')
+            verify(side, False)
+            update('recording')
+            verify(side, False)
+            update('transcribing', detail='等待网页完成…')
+            verify(side, False)
+            update('done')
+            time.sleep(1.1)
+            assert verify(side, True) == anchor
+            print('PASS dock, expand, transcribe, retract and preserve focus:', side, flush=True)
+        proc.stdin.close()
+        proc.wait(timeout=3)
+        proc, win = launch()
+        assert verify('bottom', True) == anchor
+        drag()
+        verify('bottom', False)
+        time.sleep(3)
+        verify('bottom', True)
+        update('recording')
+        drag((1199, 350))
+        verify('right', False)
+        update('error', retryInsert=True, fix='copy', status='请点击输入框后按 F8 重试。')
+        verify('right', False)
+        update('done')
+        update('starting')
+        time.sleep(1)
+        verify('right', False)
+        update('cancelled')
+        time.sleep(1.1)
+        verify('right', True)
+        drag((640, 370))
+        verify(None, False)
+        assert 'edge' not in json.loads((hud.parent / 'floating-position.json').read_text())
+        print('PASS restart, click, redock during recording, retry, fast restart and undock')
+        drag((145, 320))
+        verify('left', True)
+        update('idle', type='menu', settings={'autoHide': True})
+        assert not json.loads(hud.read_text())['shown']
+        update('starting')
+        verify('left', False)
+        update('idle', type='menu', settings={'autoHide': False})
+        update('idle')
+        verify('left', True)
+        print('PASS near-edge snap and optional hide')
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=3)
+        d.close()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
+            ['Xvfb', '-displayfd', '1', '-screen', '0', '1200x800x24', '-nolisten', 'tcp'],
+            stdout=subprocess.PIPE, text=True) as server:
+        try:
+            number = server.stdout.readline().strip()
+            assert number.isdigit()
+            check(':' + number, Path(directory))
+        finally:
+            server.terminate()

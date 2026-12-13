@@ -1,7 +1,8 @@
-"""Optional microphone peak meter. No audio is archived."""
+"""Local capture, a temporary PipeWire microphone and the browser-only level meter."""
 import array
 import os
 import subprocess
+import time
 
 try:
     import pulsectl
@@ -88,3 +89,119 @@ class Meter:
         self._kill()
         self._close_pulse()
         self.source = None
+
+
+class BufferedMic:
+    """A key-down capture and a per-recording PipeWire source for the web page.
+
+    The daemon reads PCM immediately. Only after the page confirms this source does the
+    select loop feed it, in order, at PipeWire's pace. No raw audio goes through IPC logs.
+    """
+
+    RATE = 48000
+    BYTES_PER_SECOND = RATE * 2
+    FORMAT = ['--rate', str(RATE), '--channels', '1', '--format', 's16', '--latency', '10ms']
+
+    def __init__(self, source, name, key_at):
+        self.name = name
+        self.key_at = key_at
+        self.stop_at = None
+        self.stop_reason = None
+        self.ready = False
+        self.sent_stop = False
+        self.data = bytearray()
+        self.samples = 0
+        self.peak = 0
+        self.first_ms = None
+        self.started = self.last_read = self.last_write = time.monotonic()
+        self.capture = self.output = None
+        self.capture = subprocess.Popen(
+            ['stdbuf', '-o0', 'pw-record', '--target', source, *self.FORMAT, '-'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        try:
+            # A source, never a speaker. No default-device changes or moving other Chrome streams.
+            props = ('{ media.class=Audio/Source node.virtual=true priority.session=1 '
+                     f'node.name={name} node.description={name} }}')
+            self.output = subprocess.Popen(
+                ['pw-cat', '--playback', '--target', '0', '-P', props, *self.FORMAT, '-'],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+                pipesize=4096)
+            os.set_blocking(self.output.stdin.fileno(), False)
+        except OSError:
+            self.close()
+            raise
+
+    @classmethod
+    def open(cls, key_at):
+        if pulsectl is None:
+            raise OSError('音频服务不可用')
+        try:
+            with pulsectl.Pulse('dictate-input') as pulse:
+                source = pulse.server_info().default_source_name
+        except pulsectl.PulseError as exc:
+            raise OSError('无法读取默认麦克风') from exc
+        if not source or source.endswith('.monitor') or source.startswith('Dictate-'):
+            raise OSError('请先选择系统默认麦克风')
+        return cls(source, 'Dictate-' + os.urandom(8).hex(), key_at)
+
+    def fileno(self):
+        return self.capture.stdout.fileno() if self.capture else None
+
+    def writer(self):
+        if self.ready and self.data:
+            return self.output.stdin.fileno()
+
+    def read(self):
+        chunk = os.read(self.fileno(), 65536)
+        if not chunk:
+            raise OSError('麦克风已断开')
+        self.last_read = time.monotonic()
+        if self.first_ms is None:
+            self.first_ms = round((time.time() - self.key_at) * 1000)
+        self.data.extend(chunk)
+        self.samples += len(chunk)
+        self.peak = max(self.peak, max(map(abs, array.array('h', chunk))))
+        if self.samples >= self.BYTES_PER_SECOND // 25:
+            level = self.peak / 32768
+            self.peak = self.samples = 0
+            return level
+
+    def play(self):
+        self.ready = True
+        self.last_write = time.monotonic()
+        # Allow the browser's recorder to attach before the first speech sample arrives.
+        self.data[:0] = bytes(self.BYTES_PER_SECOND // 12)
+
+    def write(self):
+        count = os.write(self.writer(), self.data[:4096])
+        del self.data[:count]
+        self.last_write = time.monotonic()
+
+    def finish(self, key_at, reason=None):
+        if self.stop_at is not None:
+            return
+        self.stop_at = key_at
+        self.stop_reason = reason
+        self.capture.kill()
+        self.data.extend(self.capture.communicate()[0])
+        self.capture = None
+        # Push the last spoken samples past the pipe and device buffers before clicking Finish.
+        self.data.extend(bytes(self.BYTES_PER_SECOND // 5))
+
+    def check(self):
+        now = time.monotonic()
+        if self.capture and now - self.last_read > 3:
+            raise OSError('未收到本机麦克风数据')
+        if self.output.poll() is not None or (self.writer() is not None and now - self.last_write > 3):
+            raise OSError('网页未接收虚拟麦克风的声音')
+        if (not self.ready and now - self.started > 95) or len(self.data) > 96 * self.BYTES_PER_SECOND:
+            raise OSError('等待网页接入超时')
+
+    def close(self):
+        self.data.clear()
+        for proc in (self.capture, self.output):
+            if proc:
+                proc.kill()
+                proc.wait()
+                (proc.stdout or proc.stdin).close()
+        self.capture = self.output = None

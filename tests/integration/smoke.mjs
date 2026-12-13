@@ -12,7 +12,24 @@ await cp(root,extension,{recursive:true});
 const manifest=JSON.parse(await readFile(join(extension,'manifest.json'),'utf8'));
 manifest.host_permissions.push('http://127.0.0.1/*','http://localhost/*'); // Test harness only; release uses activeTab.
 await writeFile(join(extension,'manifest.json'),JSON.stringify(manifest));
-await writeFile(join(extension,'background/index.js'),await readFile(join(extension,'background/index.js'),'utf8')+'\nglobalThis.__testRun=run;\n');
+const testHooks=`
+globalThis.__testRun=run;
+globalThis.__sleep=sleepDictation;
+globalThis.deliveries=[];
+globalThis.__mockDesktop=()=>{
+  clearTimeout(reconnectTimer);
+  nativePort={postMessage(m){
+    if(!['insert','history'].includes(m.type))return;
+    deliveries.push(m);
+    if(m.type==='insert'){
+      const p=nativePending.get(m.requestId);
+      clearTimeout(p.timeout);
+      nativePending.delete(m.requestId);
+      p.resolve({ok:!!m.target,error:m.target?undefined:'输入焦点已改变'});
+    }
+  }};
+};`;
+await writeFile(join(extension,'background/index.js'),await readFile(join(extension,'background/index.js'),'utf8')+'\n'+testHooks);
 const mock=`<!doctype html><meta charset="utf-8"><form><div role="textbox" contenteditable="true" data-composer-markdown><p><br></p></div><button type="button" id="start" aria-label="听写"></button><button type="button" id="finish" aria-label="停止听写" hidden></button><button type="button" id="cancel" aria-label="取消听写" hidden></button><button type="button" id="transcribeSend" aria-label="转录并发送" hidden></button></form><button type="button" id="send" aria-label="Send prompt">Send</button><script>
 window.sent=0;window.recorded=0;window.lastTrusted=false;window.stream=null;
 const start=document.querySelector('#start'),finish=document.querySelector('#finish'),cancel=document.querySelector('#cancel');
@@ -234,6 +251,134 @@ assert.equal(orphanedText[0].result,'旧草稿');
 await prepareArea();assert.equal((await invoke('toggle')).ok,true);await invoke('cancel');
 console.log('PASS idle F8 isolates legacy drafts without erasing them; next recording starts');
 
+
+// Desktop branch, fake native port. Capture delivery attempts without using X11.
+const back=expression=>evaluate(backend.cdp,expression);
+const work=expression=>evaluate(worker,expression);
+const desktop=()=>work("__testRun('toggle',null,{window:1,focus:1})");
+const resetBackend=async()=>{
+  await work(`chrome.storage.session.set({backendTabId:${backendId}})`);
+  await back("stop();start.onclick=realStart;finish.onclick=realFinish;renderMode='normal';lateMs=200;ed.textContent=''");
+  await prepareArea();
+};
+await work('__mockDesktop()');
+await back("window.realStart=start.onclick;window.realFinish=finish.onclick;window.ed=document.querySelector('[data-composer-markdown]')");
+await resetBackend();
+await back("ed.textContent='私人草稿'");
+assert.equal((await desktop()).ok,false);
+assert.equal(await backendText(),'私人草稿');
+await invoke('cancel');
+assert.equal(await backendText(),'私人草稿');
+assert.equal(await work("deliveries.length"),0);
+console.log('PASS connected desktop does not move a private draft into history or clear it');
+
+await resetBackend();
+await back("start.onclick=async e=>{await new Promise(resolve=>window.allowStart=resolve);await realStart(e)}");
+const delayedStart=desktop();
+for(let i=0;i<60&&!await back("!!window.allowStart");i++)await pause(20);
+assert(await back("!!window.allowStart"));
+const initialCount=await back('recorded');
+await invoke('cancel');
+assert.equal((await delayedStart).ok,false);
+await back("allowStart()");
+for(let i=0;i<80;i++){
+  if(await back(`recorded>${initialCount} && stream.getAudioTracks()[0].readyState==='ended'`))break;
+  await pause(25);
+}
+assert.equal(await back('recorded'),initialCount+1);
+assert.equal(await back('stream.getAudioTracks()[0].readyState'),'ended');
+assert.equal((await state()).dictationSession,undefined);
+console.log('PASS F8 before microphone permission resolves stops the delayed audio track');
+
+await resetBackend();
+await back("finish.onclick=()=>{finish.hidden=true;cancel.hidden=true;setTimeout(stop,600)}");
+assert((await desktop()).ok);
+const manual=desktop();
+await pause(100);
+await backend.cdp.call('Page.bringToFront');
+await back('ed.focus()');
+await backend.cdp.call('Input.insertText',{text:'手动编辑'});
+await foreground.cdp.call('Page.bringToFront');
+assert.equal((await manual).ok,false);
+assert.equal(await backendText(),'手动编辑');
+assert.equal(await work("deliveries.length"),0);
+await pause(650);
+console.log('PASS manual edits during transcription are neither pasted nor cleared');
+
+await resetBackend();
+await back("start.hidden=true;document.body.insertAdjacentHTML('beforeend','<div role=dialog><button>Cancel</button><button id=other>Confirm</button></div>')");
+const inspectButtons=selectors=>work(`chrome.scripting.executeScript({target:{tabId:${backendId}},func:selectors=>__backgroundDictationPage.state(selectors),args:[${JSON.stringify(selectors)}]}).then(r=>r[0].result)`);
+for(const selectors of [{},{finish:'#other'},{finish:'#send'}]){
+  const controls=await inspectButtons(selectors);
+  assert(!controls.finish && !controls.cancel);
+}
+await back("other.parentNode.remove();stop()");
+console.log('PASS unrelated dialogs, custom send and confirm selectors are excluded');
+await back("start.hidden=true;ed.hidden=true;ed.parentNode.insertAdjacentHTML('beforeend','<span id=controls><button>Cancel</button><button>Submit</button></span>')");
+const generic=await inspectButtons({});
+assert(generic.finish && generic.cancel);
+await back("controls.remove();ed.hidden=false;stop()");
+console.log('PASS paired recording controls inside the original composer still work');
+
+await resetBackend();
+await back("finish.onclick=()=>{stop();setTimeout(()=>ed.textContent='旧结果',2200)}");
+assert((await desktop()).ok);
+assert.match((await desktop()).error,/未返回文字/);
+assert.equal((await state()).backendTabId,undefined);
+assert((await desktop()).ok);
+assert.notEqual((await state()).backendTabId,backendId);
+await pause(800);
+assert.equal(await backendText(),'旧结果');
+assert((await desktop()).ok);
+assert.deepEqual(await work("deliveries.map(m=>m.text)"),['今天的工作已经完成。']);
+console.log('PASS late text after an empty result cannot leak into the following dictation');
+
+await resetBackend();
+await back("lateMs=600");
+assert((await desktop()).ok);
+const oldAlarm=await work("chrome.alarms.getAll().then(a=>a.find(x=>x.name.startsWith('dictation-watchdog')))");
+assert(oldAlarm);
+const normalFinish=desktop();
+await pause(120);
+assert.equal(await work(`chrome.alarms.get("${oldAlarm.name}").then(Boolean)`),false);
+assert.equal((await desktop()).ok,false,'extra F9 during transcription should not queue a start');
+assert((await normalFinish).ok);
+assert.equal((await state()).lastTiming.outcome,'done');
+console.log('PASS recording watchdog removed before slow transcription completes');
+
+await resetBackend();
+assert((await desktop()).ok);
+assert.equal((await state()).dictationSession.desktopTabId,targetId);
+await backend.cdp.call('Page.bringToFront');
+await desktop();
+assert.equal(await work("deliveries.at(-1).target"),null);
+console.log('PASS desktop tab change with unchanged X11 focus blocks automatic paste');
+
+await resetBackend();
+await browser.call('Browser.grantPermissions',{origin:'https://chatgpt.com',permissions:['audioCapture']});
+const testDevice=await back("navigator.mediaDevices.enumerateDevices().then(ds=>ds.find(d=>d.kind==='audioinput' && d.deviceId!=='default' && d.deviceId!=='communications')?.toJSON())");
+assert(testDevice?.label);
+await back('window.originalCapture=navigator.mediaDevices.getUserMedia');
+const startMic=label=>work(`__testRun('toggle',null,{window:1,focus:1,mic:${JSON.stringify(label)}})`);
+assert.deepEqual(await startMic(testDevice.label),{ok:true});
+assert.equal(await back("stream.getAudioTracks()[0].getSettings().deviceId"),testDevice.deviceId);
+assert(await back('navigator.mediaDevices.getUserMedia===originalCapture'));
+assert.equal((await work("__testRun('finish-mic',null,{finishMic:'wrong'})")).ok,false);
+assert.equal((await state()).dictationSession.phase,'recording');
+await invoke('cancel');
+assert.equal(await back("stream.getAudioTracks()[0].readyState"),'ended');
+const beforeMissing=await back('recorded');
+assert.equal((await startMic('Dictate-absent')).ok,false);
+assert.equal(await back('recorded'),beforeMissing);
+assert(await back('navigator.mediaDevices.getUserMedia===originalCapture'));
+console.log('PASS exact audio input, one-shot selection, stale stop and no unintended fallback');
+
+await resetBackend();
+await back("ed.textContent='关闭后保留'");
+assert((await work('__sleep()')).ok);
+assert.equal(await backendText(),'关闭后保留');
+assert.equal((await state()).backendTabId,undefined);
+console.log('PASS sleeping preserves a draft and releases the binding');
 
 console.log(JSON.stringify({chrome:version.Browser,scope:'Real unpacked extension; mock ChatGPT UI, fake microphone, test-only localhost host permission. Real ChatGPT and shortcut registration require user trial.'}));
 }catch(e){console.error(e);process.exitCode=1;}finally{for(const s of sockets)s.close();chrome.kill('SIGTERM');server.close();await pause(400);await rm(temp,{recursive:true,force:true}).catch(()=>{});}

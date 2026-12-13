@@ -77,7 +77,7 @@ with fixtures(browser=True), VirtualMic() as mic:
     key('F9')
     wait_for(lambda: status().get('phase') == 'error', 20)
     took = round(time.time() - stopped, 1)
-    assert '没有识别到语音' in status().get('status', ''), status()
+    assert '网页未返回文字' in status().get('status', ''), status()
     assert took < 8, took
     passed('stopping without speech reports it promptly', seconds=took)
     time.sleep(1.5)

@@ -86,7 +86,7 @@ class Daemon:
         self.extension_ready = False
         self.pending = None          # key replayed once Chrome/the extension connects
         self.serial = 0
-        self.restore = []            # clipboard restores: (deadline, our_text, previous)
+        self.restore = None          # (deadline, our_text, previous)
         self.history = collections.deque(maxlen=HISTORY_SIZE)
         self.pending_insert = None   # latest transcript whose desktop paste failed
         self.recording = None        # per-recording meter/limit bookkeeping
@@ -119,14 +119,18 @@ class Daemon:
         self.panel.send({'phase': phase, 'status': status, **{k: v for k, v in extra.items() if v is not None}})
 
     def push_menu(self):
-        history = [{'text': h['text'], 'at': h['at'], **({'tag': h['tag']} if h.get('tag') else {})} for h in self.history]
-        message = {'type': 'menu', 'history': history, 'settings': self.settings}
+        message = {'type': 'menu', 'history': list(self.history), 'settings': self.settings}
         line = (json.dumps(message, ensure_ascii=False) + '\n').encode()
         try:
             self.panel.proc.stdin.write(line)
             self.panel.proc.stdin.flush()
         except (OSError, AttributeError):
             pass
+
+    def remember(self, text, tag=None):
+        # A late cancelled result can shift the menu while it is open.
+        self.history.appendleft({'id': time.monotonic_ns(), 'text': text, 'at': time.strftime('%H:%M'), 'tag': tag})
+        self.push_menu()
 
     def update_setting(self, key, value):
         if key in DEFAULT_SETTINGS and key != 'sleeping':
@@ -147,11 +151,13 @@ class Daemon:
         self.settings['sleeping'] = value
         self.save_settings()
         if value:
+            self.pending = None
+            self.phase = 'sleeping'
             self.root.ungrab_key(self.cancel_code, X.AnyModifier)
             self.d.sync()
             self.stop_recording()
             self.panel.close()
-            self.record(phase='sleeping', sleeping=True, status='听写已关闭，按 F9 重新打开。')
+            self.record(phase='sleeping', sleeping=True, pending=None, status='听写已关闭，按 F9 重新打开。')
         else:
             self.grab(self.cancel_code)
             self.record(sleeping=False)
@@ -200,12 +206,13 @@ class Daemon:
             if action == 'cancel':
                 return
             self.set_sleep(False)
-        if action == 'cancel' and self.pending_insert is not None and self.phase not in ACTIVE_PHASES:
-            self.retry_pending_insert(target)
-            return
         if action == 'cancel' and self.pending:
             self.pending = None
+            self.record(pending=None)
             self.show('cancelled', '已取消启动。')
+            return
+        if action == 'cancel' and self.pending_insert is not None and self.phase not in ACTIVE_PHASES:
+            self.retry_pending_insert(target)
             return
         if not self.extension_ready:
             if action == 'toggle':
@@ -217,8 +224,6 @@ class Daemon:
             self.show('starting', '正在准备后台 ChatGPT 听写页。')
         elif action == 'toggle' and self.phase == 'recording':
             self.show('transcribing', 'F8 可以取消等待。')
-        elif action == 'cancel':
-            self.show('cancelling')
         self.command(action, target=target, keyAt=int(key_at * 1000))
 
     def command(self, action, **fields):
@@ -238,8 +243,12 @@ class Daemon:
         if not self.same_target(self.focus(), target):
             raise ValueError('输入焦点已改变，右键悬浮窗可复制这次的文字。')
         set_clipboard(text)
+        # Consecutive pastes share one restore. Do this even if focus moves during xclip.
+        if self.restore and previous == self.restore[1]:
+            previous = self.restore[2]
+        self.restore = (time.monotonic() + 1.5, text.encode(), previous)
         if not self.same_target(self.focus(), target):
-            raise ValueError('输入焦点已改变，文字已放入剪贴板。')
+            raise ValueError('输入焦点已改变，未粘贴。请选中目标输入框后按 F8。')
         # Never generate Return: chat text is inserted, never sent.
         keys = [self.d.keysym_to_keycode(XK.string_to_keysym(k)) for k in ['Control_L', 'v']]
         for k in keys:
@@ -247,7 +256,6 @@ class Daemon:
         for k in reversed(keys):
             xtest.fake_input(self.d, X.KeyRelease, k)
         self.d.sync()
-        self.restore.append((time.monotonic() + 1.5, text.encode(), previous))
         self.record(lastInsertLength=len(text), lastInsertSHA256=hashlib.sha256(text.encode()).hexdigest(),
                     lastInsertTarget=target, lastInsertAt=time.time())
 
@@ -274,19 +282,16 @@ class Daemon:
         return True
 
     def restore_clipboard(self):
-        now = time.monotonic()
-        for item in self.restore[:]:
-            deadline, ours, previous = item
-            if now < deadline:
-                continue
-            self.restore.remove(item)
-            # Restore only if nobody copied something else in the meantime.
-            if previous is not None and get_clipboard() == ours:
-                try:
-                    subprocess.run(['xclip', '-selection', 'clipboard', '-in'], input=previous,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)
-                except subprocess.SubprocessError:
-                    pass
+        if not self.restore or time.monotonic() < self.restore[0]:
+            return
+        _, ours, previous = self.restore
+        self.restore = None
+        if previous is not None and get_clipboard() == ours:
+            try:
+                subprocess.run(['xclip', '-selection', 'clipboard', '-in'], input=previous,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)
+            except (subprocess.SubprocessError, OSError):
+                pass
 
     # ---- Chrome connection -------------------------------------------------------------------
     def connect_chrome(self, command):
@@ -333,14 +338,15 @@ class Daemon:
         if self.phase in ACTIVE_PHASES:
             self.stop_recording()
             self.phase = 'error'
-            self.show('error', 'Chrome 连接已断开，本次听写已中止。')
+            self.record(phase='error', status='Chrome 连接中断，请检查听写页。')
+            self.show('error', 'Chrome 连接中断，请检查听写页是否仍在录音。')
 
     def send_bridge(self, message):
         if not self.bridge:
             return
         data = (json.dumps(message, ensure_ascii=False) + '\n').encode()
         try:
-            self.bridge.setblocking(True)
+            self.bridge.settimeout(1)
             self.bridge.sendall(data)
             self.bridge.setblocking(False)
         except OSError:
@@ -351,6 +357,7 @@ class Daemon:
         debug('from-extension', kind, message.get('phase', ''), message.get('action', ''))
         if kind == 'mode':
             self.extension_ready = True
+            self.record(extensionVersion=message.get('version'))
             # Test-only knob: a shorter recording limit from settings.json.
             if self.settings.get('recordLimitMs'):
                 self.send_bridge({'type': 'config', 'recordLimitMs': self.settings['recordLimitMs']})
@@ -364,7 +371,13 @@ class Daemon:
                 self.command('sleep')
             else:
                 self.set_sleep(bool(message.get('sleeping')))
-                if not self.sleeping:
+                if not self.sleeping and message.get('phase') in ('recording', 'transcribing'):
+                    self.on_status(message)
+                elif not self.sleeping and self.pending_insert is not None:
+                    self.show('error', '文字未粘贴，请点击目标输入框后按 F8。', retryInsert=True, fix='copy')
+                elif not self.sleeping:
+                    self.phase = 'idle'
+                    self.record(phase='idle', status='听写已就绪。')
                     self.show('idle')
         elif kind == 'command-result' and message.get('action') == 'sleep' and not message.get('ok'):
             self.closing = False
@@ -372,11 +385,12 @@ class Daemon:
             self.show('error', message.get('error', '关闭未完成，请重试。'))
         elif kind == 'status':
             self.on_status(message)
+        elif kind == 'progress' and self.phase == 'transcribing':
+            self.panel.send({'type': 'detail', 'text': message.get('detail', '')})
         elif kind == 'insert':
             text, target = message.get('text'), message.get('target')
             if isinstance(text, str) and text:
-                self.history.appendleft({'text': text, 'at': time.strftime('%H:%M')})
-                self.push_menu()
+                self.remember(text)
             try:
                 self.paste(text, target)
                 self.pending_insert = None
@@ -391,8 +405,7 @@ class Daemon:
             # but kept in 最近转写 so it can still be copied.
             text, tag = message.get('text'), message.get('tag')
             if isinstance(text, str) and text.strip() and tag in HISTORY_TAGS:
-                self.history.appendleft({'text': text, 'at': time.strftime('%H:%M'), 'tag': tag})
-                self.push_menu()
+                self.remember(text, tag)
         elif kind == 'timing' and isinstance(message.get('entry'), dict):
             self.log_timing(message['entry'])
 
@@ -410,16 +423,22 @@ class Daemon:
                     pendingInsert=self.pending_insert is not None)
         if phase == 'recording' and previous != 'recording':
             self.start_recording(message.get('limitMs') or 480000)
-            self.sound('start')
+            if message.get('elapsedMs'):
+                self.recording['start'] -= message['elapsedMs'] / 1000
+            else:
+                self.sound('start')
         elif phase != 'recording' and previous == 'recording':
             self.stop_recording()
         if phase == 'done':
             self.sound('done')
         elif phase == 'error':
             self.sound('error')
-        extra = {k: message[k] for k in ['detail', 'fix', 'limitMs', 'retryInsert'] if message.get(k)}
+        extra = {k: message[k] for k in ['detail', 'fix', 'limitMs', 'retryInsert', 'elapsedMs'] if message.get(k)}
         if phase == 'error' and self.pending_insert is not None:
             extra['retryInsert'] = True
+        elif extra.get('fix') == 'copy':
+            # No desktop transcript to copy (e.g. failed web-only insertion).
+            extra.pop('fix')
         self.show(phase, message.get('status', ''), **extra)
 
     def log_timing(self, entry):
@@ -437,6 +456,7 @@ class Daemon:
     def start_recording(self, limit_ms):
         now = time.monotonic()
         self.recording = {'start': now, 'limit': limit_ms / 1000, 'voice': False, 'lastVoice': None,
+                          'lastSample': None,
                           'silentWarned': False, 'limitWarned': False, 'pauseStopped': False, 'nextRefresh': now}
         self.meter.stop()
 
@@ -448,9 +468,13 @@ class Daemon:
         rec = self.recording
         if rec is None or level is None:
             return
+        now = time.monotonic()
+        if rec['lastSample'] is not None and now - rec['lastSample'] > 1:
+            rec['lastVoice'] = None
+        rec['lastSample'] = now
         self.panel.send({'type': 'level', 'value': round(level, 3)})
         if level >= VOICE_LEVEL:
-            rec['voice'], rec['lastVoice'] = True, time.monotonic()
+            rec['voice'], rec['lastVoice'] = True, now
             if rec['silentWarned']:
                 rec['silentWarned'] = False
                 self.panel.send({'type': 'detail', 'text': ''})
@@ -465,11 +489,12 @@ class Daemon:
             rec['nextRefresh'] = now + 1.5
             self.meter.refresh()
         elapsed = now - rec['start']
-        if self.meter.source and not rec['voice'] and elapsed > SILENCE_WARNING_S and not rec['silentWarned']:
+        fresh = rec['lastSample'] is not None and now - rec['lastSample'] < 1
+        if fresh and not rec['voice'] and elapsed > SILENCE_WARNING_S and not rec['silentWarned']:
             rec['silentWarned'] = True
             self.panel.send({'type': 'detail', 'text': '没有检测到声音，请检查麦克风'})
-        if (self.settings['autoStopOnPause'] and rec['voice'] and not rec['pauseStopped']
-                and now - rec['lastVoice'] > PAUSE_STOP_S):
+        if (self.settings['autoStopOnPause'] and fresh and rec['lastVoice'] is not None
+                and not rec['pauseStopped'] and rec['lastSample'] - rec['lastVoice'] >= PAUSE_STOP_S):
             rec['pauseStopped'] = True
             self.show('transcribing', '检测到停顿，自动结束。', detail='检测到停顿，自动结束并转写')
             self.command('toggle', target=self.focus(), keyAt=int(time.time() * 1000))
@@ -483,6 +508,7 @@ class Daemon:
         if action == 'sleep':
             if self.closing or self.sleeping:
                 return
+            self.pending = None
             if self.extension_ready:
                 self.closing = True
                 self.record(phase='closing')
@@ -491,11 +517,17 @@ class Daemon:
             else:
                 self.set_sleep(True)
         elif action == 'copy':
-            index = message.get('index', 0)
-            if isinstance(index, int) and 0 <= index < len(self.history):
+            entry_id = message.get('id')
+            if entry_id is None:
+                text = self.pending_insert
+            else:
+                text = next((h['text'] for h in self.history if h['id'] == entry_id), None)
+            if text:
                 try:
-                    set_clipboard(self.history[index]['text'])
-                    self.show('copied', '已复制到剪贴板。')
+                    set_clipboard(text)
+                    self.restore = None
+                    if self.phase not in ACTIVE_PHASES:
+                        self.show('copied', '已复制到剪贴板。')
                 except (subprocess.SubprocessError, FileNotFoundError):
                     self.show('error', '复制失败，请确认已安装 xclip。')
         elif action == 'open-backend':
@@ -508,7 +540,7 @@ class Daemon:
 
     # ---- main loop -------------------------------------------------------------------------------
     def timeout(self):
-        deadlines = [d for d, _, _ in self.restore]
+        deadlines = [self.restore[0]] if self.restore else []
         if self.pending:
             deadlines.append(self.pending['deadline'])
         if self.recording:

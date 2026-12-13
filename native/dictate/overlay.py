@@ -33,7 +33,7 @@ PHASES = {
     'recording': ('正在录音', [('F9', '结束'), ('F8', '取消')], 0),
     'transcribing': ('正在转写', [('F8', '取消')], 0),
     'cancelling': ('正在取消', [], 0),
-    'done': ('已填入', [], 2.5),
+    'done': ('已执行粘贴', [], 2.5),
     'copied': ('已复制', [], 2),
     'cancelled': ('已取消', [], 2.5),
     'error': ('听写未完成', [], 12),
@@ -49,10 +49,21 @@ HINT_SECONDS = 4          # key hints first, then the remaining time
 WARNING_SECONDS = 60
 BAR_COUNT = 5
 SHADOW = 8
+SNAP = 18                 # GTK logical pixels from the work area
+SLIDE = {'left': Gtk.StackTransitionType.SLIDE_LEFT, 'right': Gtk.StackTransitionType.SLIDE_RIGHT,
+         'top': Gtk.StackTransitionType.SLIDE_UP, 'bottom': Gtk.StackTransitionType.SLIDE_DOWN}
+OPPOSITE = {'left': 'right', 'right': 'left', 'top': 'bottom', 'bottom': 'top'}
 
 CSS = '''
 window {background-color:transparent;}
 window.solid {background-color:#1d1f25;}
+#grip {background-color:#22272e;}
+#grip.left {border-radius:0 8px 8px 0;}
+#grip.right {border-radius:8px 0 0 8px;}
+#grip.top {border-radius:0 0 8px 8px;}
+#grip.bottom {border-radius:8px 8px 0 0;}
+#grip-line {background-color:#71b89d;border-radius:2px;}
+#grip.hover #grip-line {background-color:#a0f4ce;}
 #panel {min-width:236px;background-color:#1d1f25;color:#eef0f4;border:1px solid rgba(255,255,255,.08);border-radius:20px;
   padding:9px 15px 9px 13px;box-shadow:0 3px 8px rgba(0,0,0,.40);font-family:"Ubuntu Sans",sans-serif;}
 window.solid #panel {border-radius:0;box-shadow:none;}
@@ -82,6 +93,28 @@ def send(message):
     print(json.dumps(message, ensure_ascii=False), flush=True)
 
 
+def edge_at(area, x, y, width, height, pointer):
+    """Snap the nearest side of the dropped window, breaking corner ties by the pointer."""
+    right, bottom = area.x + area.width, area.y + area.height
+    px, py = pointer
+    gaps = {'left': (x - area.x, px - area.x), 'right': (right - x - width, right - px),
+            'top': (y - area.y, py - area.y), 'bottom': (bottom - y - height, bottom - py)}
+    side = min(gaps, key=gaps.get)
+    return side if gaps[side][0] <= SNAP else None
+
+
+def bounded(area, x, y, width, height, edge=None):
+    # Dock positions use a stable centre along the edge, independent of the current size.
+    if edge in ('left', 'right'):
+        x = area.x if edge == 'left' else area.x + area.width - width
+        y -= height // 2
+    elif edge in ('top', 'bottom'):
+        x -= width // 2
+        y = area.y if edge == 'top' else area.y + area.height - height
+    return (max(area.x, min(int(x), area.x + area.width - width)),
+            max(area.y, min(int(y), area.y + area.height - height)))
+
+
 class Capsule:
     def __init__(self):
         self.phase = 'idle'
@@ -94,16 +127,22 @@ class Capsule:
         self.history = []
         self.settings = {}
         self.drag = None
-        self.press_at = None
         self.hovered = False
         self.pos = (0, 0)
+        self.folded = False
+        self.edge = None
+        self.anchor = None
         self.positioned = False
         self.last_snapshot = None
         self.tick_id = 0
         self.idle_id = 0
         try:
-            self.saved_position = json.loads(POSITION_FILE.read_text())
-        except (OSError, ValueError):
+            saved = json.loads(POSITION_FILE.read_text())
+            self.saved_position = int(saved['x']), int(saved['y'])
+            if saved.get('edge') in SLIDE:
+                self.edge = saved['edge']
+                self.anchor = self.saved_position
+        except (OSError, ValueError, KeyError, TypeError):
             self.saved_position = None
         self.build()
 
@@ -132,13 +171,31 @@ class Capsule:
         # The whole capsule is the drag handle; the transparent margin leaves room for the shadow.
         box = self.event_box = Gtk.EventBox()
         box.set_visible_window(False)
+        box.set_above_child(True)  # The stack has its own GDK window during transitions.
         w.add(box)
         box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
                        | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK
                        | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        # Shrink the actual window so the hidden part cannot eat clicks or cover a second screen.
+        self.stack = Gtk.Stack()
+        self.stack.set_homogeneous(False)
+        self.stack.set_interpolate_size(True)
+        self.stack.set_transition_duration(150)
+        box.add(self.stack)
         panel = self.panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         panel.set_name('panel')
-        box.add(panel)
+        # Let the stack clip the row instead of squeezing its padding down to grip width.
+        wrap = Gtk.Box()
+        wrap.pack_start(panel, True, True, 0)
+        self.stack.add_named(wrap, 'panel')
+        self.grip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.grip.set_name('grip')
+        self.grip_line = Gtk.Box()
+        self.grip_line.set_name('grip-line')
+        self.grip_line.set_halign(Gtk.Align.CENTER)
+        self.grip_line.set_valign(Gtk.Align.CENTER)
+        self.grip.pack_start(self.grip_line, True, True, 0)
+        self.stack.add_named(self.grip, 'grip')
         if composited:
             for side in ['top', 'bottom', 'start', 'end']:
                 getattr(panel, 'set_margin_' + side)(SHADOW)
@@ -204,6 +261,9 @@ class Capsule:
         box.connect('enter-notify-event', self.on_hover)
         box.connect('leave-notify-event', self.on_hover)
         w.connect('realize', lambda *_: self.set_cursor('grab'))
+        w.connect('size-allocate', self.on_size)
+        self.stack.connect('notify::transition-running', self.after_slide)
+        screen.connect('monitors-changed', lambda *_: GLib.idle_add(self.keep_on_screen))
         self.menu = Gtk.Menu()
         self.build_menu()
 
@@ -224,16 +284,16 @@ class Capsule:
             self.menu.append(entry)
 
         # 复制上次结果 means the last pasted transcript; cancelled ones are only listed below.
-        latest = next((i for i, h in enumerate(self.history) if not h.get('tag')), None)
-        item('复制上次结果', lambda: send({'action': 'copy', 'index': latest}), latest is not None)
+        latest = next((h['id'] for h in self.history if not h.get('tag')), None)
+        item('复制上次结果', lambda: send({'action': 'copy', 'id': latest}), latest is not None)
         recent = Gtk.MenuItem(label='最近转写')
         submenu = Gtk.Menu()
-        for index, entry in enumerate(self.history):
+        for entry in self.history:
             text = ' '.join(entry['text'].split())
             short = text if len(text) <= 22 else text[:22] + '…'
             tag = HISTORY_TAGS.get(entry.get('tag'), '')
             sub = Gtk.MenuItem(label=f"{entry['at']}  {tag}{short}")
-            sub.connect('activate', lambda _, i=index: send({'action': 'copy', 'index': i}))
+            sub.connect('activate', lambda _, i=entry['id']: send({'action': 'copy', 'id': i}))
             submenu.append(sub)
         recent.set_submenu(submenu)
         recent.set_sensitive(bool(self.history))
@@ -252,36 +312,84 @@ class Capsule:
         self.update({'phase': 'closing'})
 
     # ---- geometry and pointer ---------------------------------------------------------------------
-    def bounds(self, x, y):
+    def workarea(self, x, y):
         display = self.window.get_display()
         monitor = display.get_monitor_at_point(int(x), int(y)) or display.get_primary_monitor()
-        area = monitor.get_workarea()
-        width, height = self.window.get_size()
-        return (max(area.x, min(int(x), area.x + area.width - width)),
-                max(area.y, min(int(y), area.y + area.height - height)))
+        return monitor.get_workarea()
 
-    def move_to(self, x, y):
+    def move_to(self, pos):
         # Remember the requested position: get_position() lags until the WM applies the move.
-        self.pos = self.bounds(x, y)
-        self.window.move(*self.pos)
+        if not self.positioned or self.pos != pos:
+            self.pos = pos
+            self.window.move(*pos)
 
-    def place(self):
-        if self.positioned:
-            return
-        if self.saved_position:
-            x, y = self.saved_position['x'], self.saved_position['y']
+    def place(self, width, height):
+        if self.edge:
+            area = self.workarea(*self.anchor)
+            self.move_to(bounded(area, *self.anchor, width, height, self.edge))
+        elif self.positioned or self.saved_position:
+            x, y = self.pos if self.positioned else self.saved_position
+            self.move_to(bounded(self.workarea(x, y), x, y, width, height))
         else:
             area = self.window.get_display().get_primary_monitor().get_workarea()
-            width, height = self.window.get_size()
             x, y = area.x + (area.width - width) // 2, area.y + area.height - height - 60
-        self.move_to(x, y)
+            self.move_to(bounded(area, x, y, width, height))
         self.positioned = True
 
+    def on_size(self, window, allocation):
+        if not self.drag:
+            previous = self.pos
+            self.place(allocation.width, allocation.height)
+            if self.pos != previous and not self.stack.get_transition_running():
+                self.snapshot()
+
+    def after_slide(self, stack, _):
+        if not stack.get_transition_running():
+            GLib.idle_add(self.keep_on_screen)
+
     def keep_on_screen(self):
-        # Size changes with content (e.g. the detail line); keep the capsule fully visible.
-        self.move_to(*self.pos)
-        self.snapshot()
+        if not self.drag:
+            self.place(*self.window.get_size())
+            self.snapshot()
         return False
+
+    def fold(self, folded):
+        if folded:
+            vertical = self.edge in ('left', 'right')
+            self.grip.set_size_request(12 if vertical else 52, 52 if vertical else 12)
+            self.grip_line.set_size_request(3 if vertical else 24, 24 if vertical else 3)
+            context = self.grip.get_style_context()
+            for side in SLIDE:
+                context.remove_class(side)
+            context.add_class(self.edge)
+        self.folded = folded
+        direction = self.edge if folded else OPPOSITE.get(self.edge)
+        self.stack.set_visible_child_full('grip' if folded else 'panel',
+                                          SLIDE.get(direction, Gtk.StackTransitionType.NONE))
+        GLib.idle_add(self.keep_on_screen)
+
+    def drop(self, pointer):
+        area = self.workarea(*pointer)
+        width, height = self.window.get_size()
+        x, y = self.pos
+        self.edge = edge_at(area, x, y, width, height, pointer)
+        if self.edge:
+            # Store a point inside the chosen monitor, even along a shared screen boundary.
+            self.anchor = bounded(area, x + width // 2, y + height // 2, 1, 1, self.edge)
+            saved = dict(x=self.anchor[0], y=self.anchor[1], edge=self.edge)
+        else:
+            self.anchor = None
+            if self.folded:
+                size = self.panel.get_preferred_size().natural_size
+                x += (width - size.width) // 2
+                y += (height - size.height) // 2
+                self.move_to(bounded(area, x, y, size.width, size.height))
+            saved = dict(zip('xy', self.pos))
+        POSITION_FILE.write_text(json.dumps(saved))
+        if self.phase == 'idle':
+            self.update({'phase': 'idle'})
+        else:
+            self.keep_on_screen()
 
     def set_cursor(self, name):
         if self.window.get_window():
@@ -294,30 +402,37 @@ class Capsule:
         if event.button != 1:
             return False
         self.drag = (event.x_root, event.y_root, *self.pos)
-        self.press_at = (event.x_root, event.y_root)
         self.set_cursor('grabbing')
         return True
 
+    def drag_to(self, event):
+        px, py, x, y = self.drag
+        area = self.workarea(event.x_root, event.y_root)
+        self.move_to(bounded(area, x + event.x_root - px, y + event.y_root - py,
+                             *self.window.get_size()))
+
     def on_motion(self, widget, event):
         if self.drag and event.state & Gdk.ModifierType.BUTTON1_MASK:
-            px, py, x, y = self.drag
-            self.move_to(x + event.x_root - px, y + event.y_root - py)
+            self.drag_to(event)
             return True
         return False
 
     def on_release(self, widget, event):
         if event.button != 1 or not self.drag:
             return False
-        self.drag = None
+        px, py, *_ = self.drag
         self.set_cursor('grab')
-        px, py = self.press_at
         if abs(event.x_root - px) < 4 and abs(event.y_root - py) < 4:
-            # A click, not a drag: run the suggested fix for an error.
-            if self.phase == 'error' and self.fix:
+            self.drag = None
+            if self.folded:
+                self.fold(False)
+                self.idle_id = GLib.timeout_add(3000, self.back_to_idle)
+            elif self.phase == 'error' and self.fix:
                 send({'action': self.fix})
             return True
-        POSITION_FILE.write_text(json.dumps(dict(zip('xy', self.pos))))
-        self.snapshot()
+        self.drag_to(event)
+        self.drag = None
+        self.drop((event.x_root, event.y_root))
         return True
 
     def on_hover(self, widget, event):
@@ -330,11 +445,12 @@ class Capsule:
 
     def dim(self):
         # Idle text recedes; the opaque background keeps whatever is behind from bleeding through.
-        context = self.panel.get_style_context()
-        if self.hovered or self.drag:
-            context.add_class('hover')
-        else:
-            context.remove_class('hover')
+        for widget in (self.panel, self.grip):
+            context = widget.get_style_context()
+            if self.hovered or self.drag:
+                context.add_class('hover')
+            else:
+                context.remove_class('hover')
 
     # ---- state ------------------------------------------------------------------------------------
     def snapshot(self):
@@ -343,6 +459,7 @@ class Capsule:
                 'detail': self.detail.get_text() if self.detail.get_visible() else '',
                 'hint': self.hint.get_text(), 'acceptFocus': self.window.get_accept_focus(),
                 'shown': self.window.get_visible(), 'position': {'x': x, 'y': y}, 'draggable': True,
+                'edge': self.edge, 'folded': self.folded,
                 'timer': self.timer.get_text(), 'warning': self.panel.get_style_context().has_class('warning'),
                 'meter': [round(level, 2) for level in self.levels], 'history': len(self.history)}
         if data != self.last_snapshot:
@@ -367,12 +484,24 @@ class Capsule:
         self.snapshot()
 
     def tick(self):
+        if self.phase == 'transcribing':
+            elapsed = int(time.monotonic() - self.wait_started)
+            if elapsed >= 1:
+                self.timer.set_text(f'{elapsed // 60:02d}:{elapsed % 60:02d}')
+                self.timer.show()
+            if elapsed >= 5 and not self.live_detail and not self.base_detail:
+                self.base_detail = '正在等待网页返回文字…'
+                self.set_detail()
+            return True
         if self.phase != 'recording':
             self.tick_id = 0
             return False
         elapsed = time.monotonic() - self.record_started
         remaining = max(0, self.limit - elapsed)
-        self.timer.set_text(f'{int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}')
+        timer = f'{int(elapsed) // 60:02d}:{int(elapsed) % 60:02d}'
+        new_second = timer != self.timer.get_text()
+        if new_second:
+            self.timer.set_text(timer)
         context = self.panel.get_style_context()
         warning = remaining <= WARNING_SECONDS
         if warning and not context.has_class('warning'):
@@ -385,7 +514,8 @@ class Capsule:
         # Let the meter fall back when no level arrives (e.g. meter unavailable).
         self.levels = self.levels[1:] + [self.levels[-1] * 0.6]
         self.draw_meter()
-        self.snapshot()
+        if new_second:
+            self.snapshot()
         return True
 
     def on_level(self, value):
@@ -423,16 +553,20 @@ class Capsule:
         self.title.set_text(title)
         recording = phase == 'recording'
         if entering_recording:
-            self.record_started = time.monotonic()
+            self.record_started = time.monotonic() - message.get('elapsedMs', 0) / 1000
             self.levels = [0.0] * BAR_COUNT
             self.draw_meter()
             self.timer.set_text('00:00')
+        if phase == 'transcribing' and changed:
+            self.wait_started = time.monotonic()
+            self.timer.set_text('00:00')
         self.timer.set_visible(recording)
         self.meter.set_visible(recording)
-        if recording and not self.tick_id:
+        if (recording or phase == 'transcribing') and not self.tick_id:
             self.tick_id = GLib.timeout_add(250, self.tick)
         self.fix = message.get('fix') if phase == 'error' else None
         if phase == 'error' and message.get('retryInsert'):
+            linger = 0
             self.hint.set_markup('<b>F8</b> 重新插入   点击复制')
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
@@ -456,14 +590,20 @@ class Capsule:
         if self.idle_id:
             GLib.source_remove(self.idle_id)
             self.idle_id = 0
+        if self.edge and phase in ('done', 'copied', 'cancelled') and not self.base_detail:
+            linger = 1
         if linger:
             self.idle_id = GLib.timeout_add(int(linger * 1000), self.back_to_idle)
         self.dim()
-        if phase == 'idle' and self.settings.get('autoHide') and not self.hovered:
+        if phase == 'idle' and self.settings.get('autoHide') and not self.drag:
             self.window.hide()
         else:
+            if not self.drag or phase != 'idle':
+                if not self.window.get_visible():
+                    # Restore the saved side before mapping, without flashing a full window.
+                    self.stack.show_all()
+                self.fold(bool(self.edge) and phase == 'idle')
             self.window.show_all()
-            self.place()
         self.set_detail()
 
     def on_message(self, message):

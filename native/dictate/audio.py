@@ -22,7 +22,7 @@ class Meter:
 
     def refresh(self):
         source = self._chrome_source()
-        if source != self.source:
+        if source != self.source or (source and self.proc is None):
             self._kill()
             self.source = source
             if source:
@@ -36,7 +36,9 @@ class Meter:
                 self.pulse = pulsectl.Pulse('chatgpt-dictation-meter')
             streams = [s for s in self.pulse.source_output_list()
                        if 'chrome' in s.proplist.get('application.name', '').lower()]
-            return self.pulse.source_info(streams[-1].source).name if streams else None
+            sources = {s.source for s in streams}
+            # Do not end a dictation based on the level of another Chrome microphone.
+            return self.pulse.source_info(sources.pop()).name if len(sources) == 1 else None
         except Exception:
             self._close_pulse()
             return None

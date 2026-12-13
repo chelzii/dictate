@@ -20,23 +20,29 @@
     finish: /\b(submit dictation|confirm dictation|stop dictation|finish dictation|stop recording|dictation-submit|dictation-stop|dictation-confirm)\b|提交听写|确认听写|结束听写|停止听写|完成听写|停止录音/i,
     cancel: /\b(cancel dictation|dictation-cancel|cancel recording)\b|取消听写|取消录音/i
   };
-  const excluded = /start voice|voice mode|语音模式|语音对话|转录并发送|transcribe and send/i;
-  // Scan visible buttons once and share the result between start/finish/cancel lookups.
-  function scan() { return buttons().map(el => ({el,label:label(el)})); }
+  const excluded = /start voice|voice mode|语音模式|语音对话|发送|\bsend\b|composer-submit/i;
+  const composerRoot='#composer-background,[data-testid="composer"]';
+  let recordingRoot=null;
+  // Resolve each label once. Dialog and chat-send controls are off limits even for overrides.
+  function scan() {
+    return buttons().map(el=>({el,label:label(el)})).filter(({el,label:text})=>
+      !excluded.test(text) && !el.closest('dialog,[role="dialog"],[role="alertdialog"],[aria-disabled="true"]'));
+  }
   function find(action, selectors={}, items=scan()) {
     if (selectors[action]) {
-      const matches = [...document.querySelectorAll(selectors[action])].filter(visible);
+      const matches = items.filter(({el})=>el.matches(selectors[action]));
       if (matches.length > 1) throw Error(`自定义 ${action} 选择器必须匹配唯一可用按钮，现在匹配 ${matches.length} 个。`);
-      return matches[0] || null;
+      return matches[0]?.el || null;
     }
     const isStart = text => patterns.start.test(text) && !patterns.finish.test(text) && !patterns.cancel.test(text);
-    const matches = items.filter(({label:text}) => patterns[action].test(text) && !excluded.test(text) && (action !== 'start' || isStart(text)));
+    const matches = items.filter(({label:text}) => patterns[action].test(text) && (action !== 'start' || isStart(text)));
     if (matches.length === 1) return matches[0].el;
     if (matches.length > 1) throw Error(`找到多个 ${action} 按钮，请在扩展面板设置选择器。`);
     // Some ChatGPT builds label the recording controls simply Cancel / Submit.
     // Accept that pair only in a small shared recording control container,
     // with no Dictate button or visible composer and never a chat Send button.
-    if (action !== 'start' && !items.some(({label:text}) => isStart(text))) {
+    if (action !== 'start' && recordingRoot?.isConnected && !items.some(({label:text}) => isStart(text))) {
+      items=items.filter(({el})=>recordingRoot.contains(el));
       const name=el=>(el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '').trim();
       const cancels=items.filter(({el})=>/^(cancel|取消|取消录音)$/i.test(name(el))).map(i=>i.el);
       const finishes=items.filter(({el})=>/^(submit|confirm|done|提交|确认|完成)$/i.test(name(el)) && !/send-button|composer-submit/i.test(el.getAttribute('data-testid') || '')).map(i=>i.el);
@@ -60,10 +66,16 @@
     const r=el.getBoundingClientRect();
     return {x:r.x+r.width/2,y:r.y+r.height/2,label:label(el)};
   }
-  function click(action,selectors) {
+  function click(action,selectors,expectedEdits=userEdits) {
     const el=find(action,selectors);
     if(!el)throw Error(`未找到 ${action} 听写按钮。`);
-    if(/转录并发送|transcribe and send/i.test(label(el)))throw Error('拒绝点击会发送聊天消息的按钮。');
+    if(action!=='cancel' && (userEdits!==expectedEdits || (action==='start' && text()?.trim())))
+      throw Error('听写页已被编辑，保留原文。');
+    if(action==='start'){
+      stopWatching();
+      recordingRoot=el.closest('form') || el.closest(composerRoot) || el.parentElement;
+      if(recordingRoot===document.body)recordingRoot=null;
+    }
     el.click();
     return {label:label(el)};
   }
@@ -71,7 +83,31 @@
     const items=scan();
     return {text:text(),start:!!find('start',selectors,items),finish:!!find('finish',selectors,items),cancel:!!find('cancel',selectors,items),visibility:document.visibilityState,focus:document.hasFocus(),userEdits};
   }
-  const signature = st => JSON.stringify([st.text,st.start,st.finish,st.cancel]);
+  const signature = st => JSON.stringify([st.text,st.start,st.finish,st.cancel,st.userEdits]);
+
+  // A manually bound page may still be awaiting microphone permission after F8.
+  // Cancel its late start, but never a subsequent intentional recording.
+  let lateStart;
+  function stopWatching(){
+    lateStart?.disconnect();
+    document.removeEventListener('click',manualStart,true);
+  }
+  function manualStart(event){
+    const button=event.target.closest('button,[role="button"]');
+    if(event.isTrusted && button && patterns.start.test(label(button)))stopWatching();
+  }
+  function cancelLateStart(selectors){
+    stopWatching();
+    const checkCancel=()=>{
+      const button=find('cancel',selectors);
+      if(button){stopWatching();button.click();}
+    };
+    lateStart=new MutationObserver(checkCancel);
+    lateStart.observe(document.documentElement,{childList:true,subtree:true,attributes:true,
+      attributeFilter:['aria-label','disabled','hidden','class','data-state']});
+    document.addEventListener('click',manualStart,true);
+    checkCancel();
+  }
 
   // Event-driven waiting: resolve as soon as the page's dictation state changes,
   // instead of the service worker polling on a fixed interval. Page timers are
@@ -102,18 +138,22 @@
       observer=new MutationObserver(onMutation);
       observer.observe(document.documentElement,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['aria-label','data-testid','disabled','hidden','class','aria-hidden','data-state']});
       check();
+      // Allow the first actual mutation immediately, even if it follows setup by only 10 ms.
+      // The trailing setTimeout is often throttled in a background tab.
+      lastCheck=-Infinity;
     });
   }
   function inspect() {
     return {url:location.href,visibility:document.visibilityState,focus:document.hasFocus(),userEdits,editorFound:!!editor(),buttons:buttons().map(el=>({label:label(el),testId:el.getAttribute('data-testid')}))};
   }
-  function clear(expected) {
+  function clear(expected,expectedEdits=userEdits) {
     const el=editor();
-    if (!el || text()!==expected) return false;
+    if (!el || userEdits!==expectedEdits || text()!==expected) return false;
     if (!expected.trim()) return true;
     clearing=true;
     try {
       el.focus();
+      if(text()!==expected || editor()!==el)return false;
       if ('value' in el) {
         const proto=el.matches('textarea')?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
         Object.getOwnPropertyDescriptor(proto,'value').set.call(el,'');
@@ -139,8 +179,9 @@
     } finally { clearing=false; }
   }
   function dispose() {
+    stopWatching();
     if(waiter)settle({disposed:true});
     for(const type of userEditEvents)document.removeEventListener(type,onUserEdit,true);
   }
-  globalThis.__backgroundDictationPage={build:BUILD,point,click,state,waitChange,inspect,clear,dispose,userEditCount:()=>userEdits};
+  globalThis.__backgroundDictationPage={build:BUILD,point,click,state,waitChange,inspect,clear,dispose,cancelLateStart,userEditCount:()=>userEdits};
 })();

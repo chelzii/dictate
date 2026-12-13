@@ -19,6 +19,7 @@ def installed_status():
         data, alive = {}, False
     return {'installed': (INSTALL / 'daemon').exists(), 'running': alive,
             'connected': bool(alive and data.get('connected')), 'phase': data.get('phase') if alive else 'stopped',
+            'extensionVersion': data.get('extensionVersion') if alive and data.get('connected') else None,
             'socket': SOCKET_PATH.exists()}
 
 

@@ -1,13 +1,13 @@
 // The root compatibility manifest exists only on previously installed machines.
 const ASSET_ROOT=chrome.runtime.getManifest().background.service_worker.startsWith('extension/')?'extension/':'';
 const SESSION_KEY='dictationSession';
-const WATCHDOG='dictation-watchdog';
+const watchdog=id=>'dictation-watchdog-'+id;
 // A fresh id per service-worker lifetime; the page script re-injects itself when it differs.
 const BUILD=crypto.randomUUID();
 // Keep 250 ms of text stability, counting time already observed before the idle button.
 const STABLE_MS=250;
 const READY_STABLE_MS=80;
-// An idle dictation button with an empty editor for this long means nothing was recognised.
+// An empty editor is inconclusive. Do not reuse that document for another recording.
 const EMPTY_MS=1500;
 // Recordings end automatically at this length and are transcribed, never discarded.
 // Tests may shorten it (daemon settings.json recordLimitMs, or chrome.storage.local.recordLimitMs).
@@ -21,7 +21,6 @@ async function recordLimit(){
 const CHATGPT_URL='https://chatgpt.com/';
 let busy=false;
 let cancelRequested=false;
-let cleaning=false;
 let closeRequested=false;
 let sleepOperation;
 // In-memory copy of the running session; it carries timing marks not yet persisted.
@@ -29,6 +28,7 @@ let activeSession;
 let wakeCancel=()=>{};
 let cancelSignal=new Promise(()=>{});
 const ownedBackendTabs=new Set();
+chrome.tabs.onRemoved.addListener(id=>ownedBackendTabs.delete(id));
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
 let settingsCache;
 function settings(){return settingsCache??=chrome.storage.local.get(['selectors']).then(v=>({selectors:{},...v}));}
@@ -37,13 +37,18 @@ async function session(){return (await chrome.storage.session.get(SESSION_KEY))[
 async function save(s){await chrome.storage.session.set({[SESSION_KEY]:s});}
 async function badge(text,color='#176b55'){await Promise.all([chrome.action.setBadgeText({text}),chrome.action.setBadgeBackgroundColor({color})]);}
 function requestCancel(){cancelRequested=true;wakeCancel();}
+function checkCancelled(){if(cancelRequested || closeRequested)throw Error('听写已取消。');}
 async function injectPage(tabId){
   await chrome.scripting.executeScript({target:{tabId},func:build=>{globalThis.__backgroundDictationBuild=build;},args:[BUILD]});
   await chrome.scripting.executeScript({target:{tabId},files:[ASSET_ROOT+'content/chatgpt-page.js']});
 }
-async function page(tabId,method,...args){
+// Bind clicks and deletion to the document captured at the start of the recording.
+async function page(ref,method,...args){
+  const tabId=ref.backendTabId ?? ref;
+  const documentId=ref.backendDocumentId ?? ref.documentId;
+  const target=documentId?{tabId,documentIds:[documentId]}:{tabId};
   for(let attempt=0;;attempt++){
-    const result=await chrome.scripting.executeScript({target:{tabId},func:async(build,method,args)=>{
+    const result=await chrome.scripting.executeScript({target,func:async(build,method,args)=>{
       try {const api=globalThis.__backgroundDictationPage;if(api?.build!==build)return {stale:true};return {ok:true,value:await api[method](...args)};}catch(e){return {ok:false,error:e.message};}
     },args:[BUILD,method,args]});
     const r=result[0]?.result;
@@ -54,7 +59,7 @@ async function page(tabId,method,...args){
     return r.value;
   }
 }
-const signature=st=>JSON.stringify([st.text,st.start,st.finish,st.cancel]);
+const signature=st=>JSON.stringify([st.text,st.start,st.finish,st.cancel,st.userEdits]);
 // Next page state that differs from `st`, or null if nothing changed within `ms`.
 // The page pushes changes via MutationObserver; the local timer bounds the wait
 // because timers inside a hidden tab may be throttled.
@@ -62,15 +67,17 @@ async function nextState(tabId,selectors,st,ms){
   const changed=await Promise.race([page(tabId,'waitChange',signature(st),selectors,1000).catch(()=>null),pause(ms).then(()=>null)]);
   if(changed?.error)throw Error(changed.error);
   const now=changed && !changed.disposed?changed:await page(tabId,'state',selectors);
-  return signature(now)===signature(st)?null:now;
+  return now.documentId===st.documentId && signature(now)===signature(st)?null:now;
 }
-async function waitFor(tabId,selectors,done,timeoutMs,timeoutMessage,{cancellable=true,initial}={}){
-  const deadline=Date.now()+timeoutMs;
+async function waitFor(tabId,selectors,done,timeoutMs,timeoutMessage,{cancellable=true,initial,starting=false}={}){
+  const began=Date.now(),deadline=began+timeoutMs;
   let st=initial || await page(tabId,'state',selectors);
   while(!done(st)){
     if(cancellable && cancelRequested)throw Error('听写已取消。');
     if(Date.now()>deadline)throw Error(timeoutMessage);
-    const next=await Promise.race([nextState(tabId,selectors,st,400),...(cancellable?[cancelSignal]:[])]);
+    // Hidden tabs throttle the observer's trailing timer. Poll faster only during startup.
+    const fallback=starting && Date.now()-began<1000?100:400;
+    const next=await Promise.race([nextState(tabId,selectors,st,fallback),...(cancellable?[cancelSignal]:[])]);
     if(next)st=next;
   }
   return st;
@@ -87,15 +94,15 @@ async function target(s,method,...args){
 async function toast(s,text,error=false,ttl=0){
   if(!nativePort)await target(s,'status',text,error,ttl).catch(()=>{});
 }
-async function click(tabId,action,selectors){
-  return page(tabId,'click',action,selectors);
-}
 function mark(s,name,at=Date.now()){(s.t??={})[name]=at;}
 function reportTiming(s,outcome,error){
   const t=s?.t;if(!t)return;
   const span=(a,b)=>t[a] && t[b]?t[b]-t[a]:undefined;
   const entry={at:new Date().toISOString(),outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
     startupMs:span('key','recording'),openPageMs:span('opened','pageReady'),recordMs:span('recording','stopKey'),
+    startClickMs:span('key','startClick'),firstTextMs:span('finishClick','firstText'),
+    elapsedMs:Date.now()-t.key,phase:s.phase,
+    ...(t.startState?{startState:t.startState}:{}),
     transcribeMs:span('finishClick','text'),settleMs:span('text','stable'),insertMs:span('stable','inserted'),stopToInsertMs:span('stopKey','inserted'),
     ...(t.trace?{trace:t.trace}:{}),...(t.discardWaitMs!==undefined?{discardWaitMs:t.discardWaitMs}:{}),
     ...(error?{error}:{})};
@@ -103,11 +110,8 @@ function reportTiming(s,outcome,error){
   try{nativePort?.postMessage({type:'timing',entry});}catch{}
 }
 async function cleanup(s){
-  cleaning=true;
-  try{
-    clearTimeout(limitTimer);
-    await Promise.all([target(s,'forget',s.id).catch(()=>{}),chrome.alarms.clear(WATCHDOG),chrome.storage.session.remove(SESSION_KEY)]);
-  }finally{cleaning=false;}
+  clearTimeout(limitTimer);
+  await Promise.all([target(s,'forget',s.id).catch(()=>{}),chrome.alarms.clear(watchdog(s.id)),chrome.storage.session.remove(SESSION_KEY)]);
 }
 // ---- Discarding a cancelled transcription -------------------------------------------------
 // ChatGPT cannot abort a transcription in flight: after F8 its result still lands in the
@@ -138,7 +142,7 @@ async function pendingDiscard(backendTabId){
   if(discardRun && (!backendTabId || discardRun.job.backendTabId===backendTabId))return {done:discardRun.promise};
   const {[DISCARD_KEY]:job}=await chrome.storage.session.get(DISCARD_KEY);
   if(!job || (backendTabId && job.backendTabId!==backendTabId))return null;
-  if(job.deadline<=Date.now()){await chrome.storage.session.remove(DISCARD_KEY);return null;}
+  if(job.deadline<=Date.now()){await finishDiscard(job,'timeout');return null;}
   return {done:runDiscard(job)};
 }
 async function discard(job){
@@ -153,26 +157,25 @@ async function discard(job){
     return Date.now()-changedAt>=STABLE_MS;
   };
   let st;
-  try{st=await waitFor(job.backendTabId,selectors,settled,Math.max(0,job.deadline-Date.now()),'timeout',{cancellable:false});}
+  try{st=await waitFor(job,selectors,settled,Math.max(0,job.deadline-Date.now()),'timeout',{cancellable:false});}
   catch(e){return finishDiscard(job,e.message==='timeout'?'timeout':'failed',undefined,e.message);}
   const text=st.text || '';
   if(!text.trim())return finishDiscard(job,'empty');
   // Only the transcript we started may be erased silently: same document, no edits by a person.
-  if(st.documentId===job.documentId && st.userEdits===job.userEdits && await page(job.backendTabId,'clear',text).catch(()=>false)){
+  if(st.userEdits===job.userEdits && await page(job,'clear',text,job.userEdits).catch(()=>false)){
     await keepRecovered(text,'cancelled');
     return finishDiscard(job,'cleared',text);
   }
-  // Someone typed in the page meanwhile, so it holds more than our transcript.
-  if(await recoverResidue(job.backendTabId,st))return finishDiscard(job,'recovered',text);
-  await isolateBackend(job.backendTabId);
   return finishDiscard(job,'isolated',text);
 }
 async function finishDiscard(job,result,text,error){
+  // An empty editor can still receive an old result. Only reuse a confirmed clean page.
+  if(result!=='cleared')await isolateBackend(job.backendTabId);
   const {[DISCARD_KEY]:stored,backendTabId}=await chrome.storage.session.get([DISCARD_KEY,'backendTabId']);
   if(stored?.id===job.id)await chrome.storage.session.remove(DISCARD_KEY);
   // A page left behind by DISCARD_WAIT_MS is no longer bound; close it once it is clean.
-  if(backendTabId!==job.backendTabId && ['cleared','empty','recovered'].includes(result) && ownedBackendTabs.has(job.backendTabId)){
-    await chrome.tabs.remove(job.backendTabId).catch(()=>{});ownedBackendTabs.delete(job.backendTabId);
+  if(backendTabId!==job.backendTabId && ['cleared','empty'].includes(result)){
+    setTimeout(()=>closeUnusedPage(job.backendTabId,job.documentId,job.userEdits),result==='empty'?DISCARD_TIMEOUT_MS:0);
   }
   const entry={at:new Date().toISOString(),outcome:'discarded',result,discardMs:Date.now()-job.since,
     ...(text?{textLength:text.length}:{}),...(error?{error}:{})};
@@ -185,34 +188,57 @@ async function keepRecovered(text,tag){
   await chrome.storage.session.set({recoveredResults:[{text,tag,at:Date.now()},...recoveredResults].slice(0,10)});
   try{nativePort?.postMessage({type:'history',text,tag});}catch{}
 }
-// Text left in the backend editor that we do not own. With the desktop service connected it is
-// saved to the panel history and then cleared; without it nothing can keep the text safe, so the
-// page is left untouched and the next dictation uses a fresh backend page.
-async function recoverResidue(tabId,st){
-  if(!nativePort || !st?.text?.trim() || !(st.start && !st.finish && !st.cancel))return false;
-  await keepRecovered(st.text,'residue');
-  return !!await page(tabId,'clear',st.text).catch(()=>false);
-}
 async function isolateBackend(tabId){
   const {backendTabId}=await chrome.storage.session.get('backendTabId');
-  if(backendTabId===tabId)await chrome.storage.session.remove(['backendTabId','pendingDraftCleanup']);
+  if(backendTabId!==tabId)return;
+  await chrome.storage.session.remove(['backendTabId','pendingDraftCleanup']);
+  await chrome.tabs.update(tabId,{autoDiscardable:true}).catch(()=>{});
+}
+// Leave a late result or a user draft available in its original tab.
+async function closeUnusedPage(tabId,documentId,userEdits){
+  if(!ownedBackendTabs.has(tabId))return;
+  const tab=await chrome.tabs.get(tabId).catch(()=>null);
+  if(!tab || tab.active || (await chrome.storage.session.get('backendTabId')).backendTabId===tabId)return;
+  const st=await page({backendTabId:tabId,backendDocumentId:documentId},'state',(await settings()).selectors).catch(()=>null);
+  if(st?.start && !st.finish && !st.cancel && st.userEdits===userEdits && st.text?.trim()==='')
+    await chrome.tabs.remove(tabId).catch(()=>{});
+}
+async function stopCapture(s){
+  const {selectors}=await settings();
+  const st=await page(s,'state',selectors);
+  if(st.cancel || st.finish){
+    await page(s,'click','cancel',selectors);
+    await waitFor(s,selectors,st=>!st.cancel && !st.finish,2000,'录音界面尚未退出',{cancellable:false});
+  }else if(s.phase==='starting'){
+    // The click can succeed AFTER the user cancelled or the startup timeout expired.
+    await isolateBackend(s.backendTabId);
+    if(ownedBackendTabs.has(s.backendTabId) && st.userEdits===s.backendUserEdits && !st.text?.trim()){
+      await chrome.tabs.remove(s.backendTabId);
+    }else{
+      await page(s,'cancelLateStart',selectors);
+      return false;
+    }
+  }
+  return true;
 }
 async function abort(s,message){
   const cancelled=message==='听写已取消。';
   if(s){
-    if(s.clickedStart){
+    if(s.clickedStart && !closeRequested){
       try{
-        const {selectors}=await settings();
-        const st=await page(s.backendTabId,'state',selectors);
-        if(st.cancel || st.finish){
-          await click(s.backendTabId,'cancel',selectors);
-          await waitFor(s.backendTabId,selectors,st=>!st.cancel && !st.finish,2000,'录音界面尚未退出',{cancellable:false});
-        }
+        if(!await stopCapture(s))message+=' 尚未确认停录，请检查原听写页。';
       }catch{
-        message+=' 无法确认录音已停止，请打开专用 ChatGPT 页手动停止。';
+        await isolateBackend(s.backendTabId);
+        message+=' 无法确认录音已停止，请检查原听写页。';
       }
     }
-    if(cancelled && s.phase==='transcribing')await startDiscard(s);
+    if(s.phase==='transcribing' && !closeRequested){
+      if(cancelled)await startDiscard(s);
+      else {
+        await isolateBackend(s.backendTabId);
+        setTimeout(()=>closeUnusedPage(s.backendTabId,s.backendDocumentId,s.backendUserEdits),DISCARD_TIMEOUT_MS);
+      }
+    }
     await toast(s,message,true);
     await cleanup(s);
     reportTiming(s,cancelled?'cancelled':'error',cancelled?undefined:message);
@@ -222,7 +248,7 @@ async function abort(s,message){
 // What a click on the error panel should do: problems inside the ChatGPT page are fixed
 // there; the text itself is always recoverable from the panel history.
 function fixFor(message){
-  if(/没有识别到/.test(message))return;
+  if(/未返回文字|原听写页|网页已变化/.test(message))return;
   if(/焦点|窗口|标签页|插入|本机/.test(message))return 'copy';
   if(/ChatGPT|听写页|草稿|按钮|麦克风|录音|登录|超时/.test(message))return 'open-backend';
 }
@@ -233,8 +259,16 @@ async function publishStatus(phase,status,ok=true,extra={}){
   await chrome.storage.session.set({lastStatus:status});
 }
 async function start(tab,desktopTarget,keyAt){
-  await publishStatus('starting','正在准备后台 ChatGPT 听写页，请等待录音提示。');
   const t={key:keyAt};
+  const s={id:crypto.randomUUID(),phase:'starting',startedAt:Date.now(),t};
+  if(desktopTarget){
+    s.sink='desktop';s.desktopTarget=desktopTarget;
+    // X11 cannot distinguish tabs within a Chrome window. Save only the active tab ID.
+    const win=await chrome.windows.getLastFocused().catch(()=>null);
+    if(win?.focused)s.desktopTabId=(await chrome.tabs.query({windowId:win.id,active:true}))[0]?.id;
+  }
+  activeSession=s;
+  await publishStatus('starting','正在准备后台 ChatGPT 听写页，请等待录音提示。');
   const config=await settings();
   const bound=(await chrome.storage.session.get('backendTabId')).backendTabId;
   const discarding=bound?await pendingDiscard(bound):null;
@@ -250,6 +284,11 @@ async function start(tab,desktopTarget,keyAt){
   }
   let {backendTabId}=await chrome.storage.session.get('backendTabId');
   let backend=backendTabId?await chrome.tabs.get(backendTabId).catch(()=>null):null;
+  if(backend?.discarded || backend?.frozen){
+    await isolateBackend(backendTabId);
+    backend=null;
+  }
+  checkCancelled();
   if(!backend){
     // No separate setup step: ChatGPT login and microphone permission live in the Chrome profile,
     // so the first F9 opens the page itself; a missing login is reported once the page loads.
@@ -270,13 +309,12 @@ async function start(tab,desktopTarget,keyAt){
     if(!ready)throw Error('后台听写页未就绪，请确认 ChatGPT 登录状态。');
     t.pageReady=Date.now();
   }
-  backend=await chrome.tabs.get(backendTabId);
+  s.backendTabId=backendTabId;
+  if(t.opened)backend=await chrome.tabs.get(backendTabId);
   if(!desktopTarget && !tab?.id)throw Error('无法取得当前标签页。');
-  if(!desktopTarget && tab.id===backendTabId)throw Error('请在其他网页的输入框中使用快捷键。');
+  if((desktopTarget?s.desktopTabId:tab.id)===backendTabId)throw Error('请在专用听写页以外的输入框中使用快捷键。');
   if(!/^https:\/\/chatgpt\.com(?:\/|$)/.test(backend.url || ''))throw Error('绑定的听写页已关闭或离开 ChatGPT，请重新绑定。');
-  if(backend.discarded || backend.frozen)throw Error('听写页已休眠，请手动打开一次恢复后重试。');
-  const s={id:crypto.randomUUID(),backendTabId,phase:'starting',startedAt:Date.now(),t};
-  if(desktopTarget){s.sink='desktop';s.desktopTarget=desktopTarget;}else{
+  if(!desktopTarget){
     const injected=await chrome.scripting.executeScript({target:{tabId:tab.id,allFrames:true},files:[ASSET_ROOT+'content/target.js']});
     const documents=injected.map(r=>r.documentId).filter(Boolean);
     if(!documents.length)throw Error('无法取得目标文档标识。');
@@ -285,13 +323,13 @@ async function start(tab,desktopTarget,keyAt){
     if(focused.length!==1)throw Error('无法访问当前输入文档；跨域 iframe 需要相应站点权限，可使用本机 F9 粘贴。');
     s.targetTabId=tab.id;s.targetDocumentId=focused[0].documentId;
   }
-  await save(s);activeSession=s;
+  checkCancelled();
   // Independent setup steps run concurrently. allSettled keeps every write finished
   // before a failure reaches abort(), so the session is never left half-saved.
   const steps=await Promise.allSettled([
     page(backendTabId,'state',config.selectors),
     target(s,'capture',s.id),
-    chrome.storage.local.set({backendInitialized:true}),
+    save(s),
     badge('…'),
     chrome.tabs.update(backendTabId,{autoDiscardable:false})
   ]);
@@ -305,32 +343,37 @@ async function start(tab,desktopTarget,keyAt){
        pending.documentId===initial.documentId && pending.userEdits===initial.userEdits &&
        pending.text===initial.text && Date.now()-pending.at<10*60*1000 &&
        initial.start && !initial.finish && !initial.cancel){
-      if(await page(backendTabId,'clear',pending.text)){
+      if(await page(pending,'clear',pending.text,pending.userEdits)){
         await chrome.storage.session.remove('pendingDraftCleanup');
         initial=await page(backendTabId,'state',config.selectors);
       }
     }
-    if(initial.text.trim() && await recoverResidue(backendTabId,initial)){
-      await publishStatus('starting','后台页残留文字已移到「最近转写」。',true,{detail:'后台页残留文字已移到「最近转写」'});
-      initial=await page(backendTabId,'state',config.selectors);
-    }
-    if(initial.text.trim())throw Error('专用听写页有未清空的草稿，请处理后再试；工具不会覆盖它。');
+    if(initial.text.trim())throw Error('专用听写页有草稿，已保留。按 F8 隔离原页，下次 F9 打开新页。');
   }
   if(!initial.start || initial.finish || initial.cancel)throw Error('听写页不是空闲状态，或按钮未识别。请查看面板诊断。');
   if(cancelRequested)throw Error('听写已取消。');
   await toast(s,'正在启动 ChatGPT 后台听写…');
   s.backendDocumentId=initial.documentId;s.backendUserEdits=initial.userEdits;
-  s.clickedStart=true;await save(s);
-  await click(backendTabId,'start',config.selectors);
+  checkCancelled();
+  s.clickedStart=true;
+  await page(s,'click','start',config.selectors,s.backendUserEdits);
   mark(s,'startClick');
-  await waitFor(backendTabId,config.selectors,st=>st.finish || st.cancel,12000,'12 秒内未确认进入听写状态。请检查麦克风权限，或在面板设置结束/取消按钮选择器。');
+  await save(s);
+  await waitFor(s,config.selectors,st=>{
+    t.startState={start:st.start,finish:st.finish,cancel:st.cancel,editor:st.text!==null,visibility:st.visibility};
+    return st.finish || st.cancel;
+  },12000,'12 秒内未确认录音。请检查麦克风权限，下次 F9 将换页重试。',{starting:true});
+  checkCancelled();
   mark(s,'recording');
-  s.phase='recording';
   const limitMs=await recordLimit();
+  checkCancelled();
+  s.limitMs=limitMs;
+  s.phase='recording';
   // The timer ends the recording on time; the alarm is a fallback if the worker was suspended.
   clearTimeout(limitTimer);limitTimer=setTimeout(()=>autoFinish(s.id),limitMs);
   await Promise.all([save(s),publishStatus('recording','现在可以讲话，按 F9 结束，F8 取消。',true,{limitMs}),badge('REC'),toast(s,'正在听写 · F9 结束 · F8 取消'),
-    chrome.alarms.create(WATCHDOG,{delayInMinutes:Math.max(.5,limitMs/60000+.5)})]);
+    chrome.alarms.create(watchdog(s.id),{delayInMinutes:Math.max(.5,limitMs/60000+.5)})]);
+  checkCancelled();
 }
 async function finish(s,keyAt,reason){
   activeSession=s;
@@ -339,40 +382,45 @@ async function finish(s,keyAt,reason){
   mark(s,'stopKey',keyAt);
   s.phase='transcribing';
   // Stop the recording first: everything else can happen while ChatGPT transcribes.
-  const clicking=click(s.backendTabId,'finish',selectors);
-  const detail=reason==='limit'?`已到 ${Math.round(await recordLimit()/60000)} 分钟上限，自动结束并转写`:undefined;
+  const clicking=page(s,'click','finish',selectors,s.backendUserEdits).then(()=>mark(s,'finishClick'));
+  const detail=reason==='limit'?`已到 ${Math.round(s.limitMs/60000)} 分钟上限，自动结束并转写`:undefined;
   if(reason)(s.t??={}).autoFinish=reason;
-  await Promise.all([save(s),publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail}),badge('…'),toast(s,'ChatGPT 正在转写…')]);
-  await clicking;
-  mark(s,'finishClick');
+  await Promise.all([clicking,chrome.alarms.clear(watchdog(s.id)),save(s),publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail}),badge('…'),toast(s,'ChatGPT 正在转写…')]);
   const ready=st=>st.start && !st.finish && !st.cancel && (st.text || '').trim();
-  const timeout='转写等待超时。请查看专用听写页；若已有文字，可手动复制。';
+  const timeout='转写等待超时。请查看原听写页，若已有文字，可手动复制。';
+  const empty='网页未返回文字。请检查原听写页和麦克风，下次 F9 将换页重试。';
   const deadline=Date.now()+90000;
   // Page states after stopping, for the timing log: [ms, start, finish, cancel, text length].
   const trace=s.t.trace=[];let last='';
-  // While transcribing, ChatGPT hides the dictation button. If it comes back with an empty
-  // editor, nothing was recognised: report that instead of waiting for the full timeout.
+  // An empty idle page does not tell us whether the microphone or the service failed.
   let emptySince=0,lastText,lastTextChangedAt=Date.now();
   const nothing=st=>st.start && !st.finish && !st.cancel && !(st.text || '').trim();
   const traced=st=>{
+    if(st.userEdits!==s.backendUserEdits)throw Error('原听写页已被编辑，已保留草稿，未自动粘贴。');
+    if(st.text?.trim() && !s.t.firstText){
+      mark(s,'firstText');
+      if(!st.start && !cancelRequested){
+        try{nativePort?.postMessage({type:'progress',detail:'已收到文字，等待网页完成…'});}catch{}
+      }
+    }
     if(st.text!==lastText){lastText=st.text;lastTextChangedAt=Date.now();}
     const sig=signature(st);if(sig!==last && trace.length<12){last=sig;trace.push([Date.now()-s.t.finishClick,+st.start,+st.finish,+st.cancel,(st.text || '').length]);}
     emptySince=nothing(st)?emptySince || Date.now():0;
     return ready(st) || (emptySince && Date.now()-emptySince>=EMPTY_MS);
   };
-  let st=await waitFor(s.backendTabId,selectors,traced,90000,timeout);
-  if(!ready(st))throw Error('没有识别到语音，请靠近麦克风再说一次。');
+  let st=await waitFor(s,selectors,traced,90000,timeout);
+  if(!ready(st))throw Error(empty);
   mark(s,'text');
   let readySince=Date.now();
   for(;;){
     if(cancelRequested)throw Error('听写已取消。');
     if(Date.now()>=deadline)throw Error(timeout);
     const waitMs=Math.max(READY_STABLE_MS-(Date.now()-readySince),STABLE_MS-(Date.now()-lastTextChangedAt),1);
-    const next=await nextState(s.backendTabId,selectors,st,Math.min(waitMs,deadline-Date.now()));
+    const next=await nextState(s,selectors,st,Math.min(waitMs,deadline-Date.now()));
     if(!next){if(Date.now()>=deadline)throw Error(timeout);break;}
     traced(next);
-    st=ready(next)?next:await waitFor(s.backendTabId,selectors,traced,deadline-Date.now(),timeout,{initial:next});
-    if(!ready(st))throw Error('没有识别到语音，请靠近麦克风再说一次。');
+    st=ready(next)?next:await waitFor(s,selectors,traced,deadline-Date.now(),timeout,{initial:next});
+    if(!ready(st))throw Error(empty);
     readySince=Date.now();
   }
   mark(s,'stable');
@@ -380,26 +428,33 @@ async function finish(s,keyAt,reason){
   if(cancelRequested)throw Error('听写已取消。');
   if(closeRequested)throw Error('听写已关闭。');
   await chrome.storage.session.set({lastResult:transcript,lastResultAt:Date.now()});
-  let status='文字已填入原输入框。';let failed=false;
+  checkCancelled();
+  let status=s.sink==='desktop'?'已执行粘贴。':'文字已填入原输入框。';let failed=false;
   try{
     if(s.sink==='desktop'){
-      const inserted=await nativeRequest({type:'insert',text:transcript,target:s.desktopTarget});
+      const sameTab=!s.desktopTabId || await chrome.tabs.get(s.desktopTabId).then(tab=>tab.active,()=>false);
+      checkCancelled();
+      // A missing target makes the daemon retain the text for F8, without sending Ctrl+V.
+      s.inserting=true;
+      const inserted=await nativeRequest({type:'insert',text:transcript,target:sameTab?s.desktopTarget:null});
       if(!inserted.ok)throw Error(inserted.error);
     }else{
       const currentTab=await chrome.tabs.query({active:true,lastFocusedWindow:true});
+      checkCancelled();
       if(currentTab[0]?.id!==s.targetTabId)throw Error('当前标签页已改变，转写结果已保留在扩展面板。');
+      s.inserting=true;
       await target(s,'insert',s.id,transcript);
     }
     mark(s,'inserted');
     await toast(s,'听写已填入',false,3000);
-  }catch(e){status=e.message;failed=true;await toast(s,status,true);}
+  }catch(e){checkCancelled();status=e.message;failed=true;await toast(s,status,true);}
   await Promise.all([publishStatus(failed?'error':'done',status,!failed,{fix:failed?'copy':undefined}),badge(failed?'COPY':'✓',failed?'#966000':'#176b55')]);
   reportTiming(s,failed?'error':'done',failed?status:undefined);
   await Promise.all([(async()=>{
-    if(await page(s.backendTabId,'clear',transcript).catch(()=>false)){
+    if(await page(s,'clear',transcript,s.backendUserEdits).catch(()=>false)){
       await chrome.storage.session.remove('pendingDraftCleanup');
     }else{
-      const remaining=await page(s.backendTabId,'state',selectors).catch(()=>null);
+      const remaining=await page(s,'state',selectors).catch(()=>null);
       if(remaining?.text===transcript && remaining.documentId===st.documentId && remaining.userEdits===st.userEdits){
         await chrome.storage.session.set({pendingDraftCleanup:{build:BUILD,backendTabId:s.backendTabId,
           documentId:remaining.documentId,userEdits:remaining.userEdits,text:transcript,at:Date.now()}});
@@ -437,7 +492,14 @@ async function openBackend(){
 }
 async function run(action,tab,desktopTarget,keyAt=Date.now(),reason){
   if(closeRequested)return {ok:false,error:'正在关闭听写，请稍候。'};
-  if(busy){if(action==='cancel'){requestCancel();await publishStatus('cancelling','正在取消当前任务…');}else{const current=await session();await publishStatus(current?.phase || 'starting','当前任务正在处理中，请等待；F8 可以取消。');}return {ok:false,error:'正在启动或转写，请稍候；取消请求会在当前操作后处理。'};}
+  if(busy){
+    // Repeated toggles must not overwrite a final status or reset the retry state.
+    if(action==='cancel' && !activeSession?.inserting){
+      requestCancel();
+      await publishStatus('cancelling','正在取消当前任务…');
+    }
+    return {ok:false,error:'当前任务正在处理中，请稍候。'};
+  }
   busy=true;cancelRequested=false;
   cancelSignal=new Promise(resolve=>{wakeCancel=()=>resolve(null);});
   try{
@@ -449,12 +511,8 @@ async function run(action,tab,desktopTarget,keyAt=Date.now(),reason){
         const {backendTabId}=await chrome.storage.session.get('backendTabId');
         const st=backendTabId?await page(backendTabId,'state',(await settings()).selectors).catch(()=>null):null;
         if(st?.text?.trim() && !st.finish && !st.cancel){
-          if(await recoverResidue(backendTabId,st))await publishStatus('cancelled','后台页残留文字已清理，并移到「最近转写」。');
-          else {
-            // Without the desktop service the text cannot be kept safe: leave it, use a fresh page next time.
-            await isolateBackend(backendTabId);
-            await publishStatus('cancelled','后台草稿已隔离，下次听写自动打开新页；原文字保留。');
-          }
+          await isolateBackend(backendTabId);
+          await publishStatus('cancelled','后台草稿已隔离，下次听写自动打开新页；原文字保留。');
         }else await publishStatus('cancelled','当前没有进行中的听写。');
       }
       return {ok:true};
@@ -466,7 +524,7 @@ async function run(action,tab,desktopTarget,keyAt=Date.now(),reason){
   }catch(e){
     const saved=await session();
     const message=cancelRequested && !closeRequested?'听写已取消。':e.message;
-    await abort(saved && activeSession?.id===saved.id?activeSession:saved,message);return {ok:false,error:message};
+    await abort(activeSession || saved,message);return {ok:false,error:message};
   }
   finally{busy=false;cancelRequested=false;activeSession=undefined;}
 }
@@ -480,7 +538,13 @@ async function sleepDictation(){
       const {backendTabId}=await chrome.storage.session.get('backendTabId');
       if(backendTabId){
         const tab=await chrome.tabs.get(backendTabId).catch(()=>null);
-        if(tab && (ownedBackendTabs.has(backendTabId) || [tab.url,tab.pendingUrl].some(url=>/^https:\/\/chatgpt\.com(?:\/|$)/.test(url || '')))){await chrome.tabs.remove(backendTabId);ownedBackendTabs.delete(backendTabId);}
+        if(!tab || ![tab.url,tab.pendingUrl].some(url=>/^https:\/\/chatgpt\.com(?:\/|$)/.test(url || '')))return;
+        const st=await page(backendTabId,'state',(await settings()).selectors).catch(()=>null);
+        if(st?.text?.trim() && !st.finish && !st.cancel){
+          await isolateBackend(backendTabId);
+          return;
+        }
+        await chrome.tabs.remove(backendTabId);
       }
     };
     try{
@@ -489,7 +553,6 @@ async function sleepDictation(){
       // Starting may have created a new page while the close request was arriving.
       await retire();
       const remaining=await session();if(remaining)await cleanup(remaining);
-      await chrome.alarms.clear(WATCHDOG);
       await chrome.storage.session.remove('backendTabId');
       await badge('');
       await publishStatus('sleeping','听写已关闭，按 F9 重新打开。');
@@ -556,11 +619,9 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
   return true;
 });
 chrome.alarms.onAlarm.addListener(async alarm=>{
-  if(alarm.name!==WATCHDOG)return;
+  if(!alarm.name.startsWith('dictation-watchdog-'))return;
   const s=await session();
-  if(s?.phase==='recording')return autoFinish(s.id);
-  if(busy){requestCancel();return;}
-  if(s)await run('cancel');
+  if(s?.phase==='recording' && alarm.name===watchdog(s.id))return autoFinish(s.id);
 });
 
 // The native host owns global F9/F8 and desktop insertion. No private web API is replayed.
@@ -589,9 +650,14 @@ function connectNative(){
   clearTimeout(reconnectTimer);
   try{
     const port=chrome.runtime.connectNative('com.chelizi.chatgpt_dictation');nativePort=port;
-    chrome.storage.local.get('dictationSleeping').then(state=>{
+    Promise.all([chrome.storage.local.get('dictationSleeping'),session()]).then(([state,s])=>{
+      if(nativePort!==port)return;
       closeRequested=!!state.dictationSleeping;
-      try{port.postMessage({type:'mode',sleeping:closeRequested});}catch{}
+      const mode={type:'mode',sleeping:closeRequested,version:chrome.runtime.getManifest().version};
+      if(s?.phase==='recording'){
+        Object.assign(mode,{phase:s.phase,limitMs:s.limitMs,elapsedMs:Math.max(0,Date.now()-s.t.recording)});
+      }else if(s?.phase==='transcribing' && busy)mode.phase=s.phase;
+      try{port.postMessage(mode);}catch{}
     });
     port.onDisconnect.addListener(()=>{
       const error=chrome.runtime.lastError?.message || '本机服务断开';
@@ -622,6 +688,7 @@ function connectNative(){
   }catch{nativePort=null;scheduleReconnect();}
 }
 chrome.alarms.onAlarm.addListener(alarm=>{if(alarm.name===RECONNECT_ALARM)connectNative();});
+chrome.runtime.onInstalled.addListener(connectNative);
 chrome.runtime.onStartup.addListener(connectNative);
 connectNative();
 // Finish a discard interrupted by a service-worker restart.

@@ -10,7 +10,11 @@ python scripts/check.py
 
 包括 Python 编译、单元测试和 `tests/integration/smoke.mjs`。需要 Google Chrome、Node 22+；不依赖真实 ChatGPT 账号。模拟页面覆盖开始/结束、插入、不发送聊天、取消、选区保护、contenteditable、录音上限和草稿保护。
 
-单元测试覆盖通信分片、焦点保护、只读状态、安装失败回退、重复安装、卸载和发布包。CI 只运行这类隔离检查。
+单元测试还覆盖断线恢复、音量采样中断、关闭时清除排队命令、连续粘贴与剪贴板恢复、历史记录复制、安装回退和发布包。浏览器回归使用模拟本机端口检查迟到启动、跨段结果、输入保护、录音闹钟、切换标签及关闭时的草稿保护。CI 只运行隔离检查。
+
+## 浮窗贴边
+
+在已安装 python-xlib、系统 GTK3 和 Xvfb 的环境运行 `python tests/integration/docking.py`。测试使用独立虚拟屏幕和临时缓存，实际拖动 GTK 窗口，验证四边停靠、展开和收回、键盘焦点、重启恢复、重新拖动、错误重试与自动隐藏。无需登录或麦克风。
 
 ## 真实在线验收
 
@@ -52,6 +56,6 @@ python3 tests/integration/install-lifecycle.py --dependency-venv /path/to/depend
 
 ## 转写中取消
 
-`python3 tests/manual/real/run-cancel-transcribing.py` 使用真实 F9/F8、已知语音和 GTK 目标输入框，在结束录音后的不同时刻按 F8（含 F8 后立即 F9）。检查：取消的文字不填入；后台在耗时日志中记录 `discarded`（`cleared` 或 `empty`）；之后的 F9 不冷启动、不报草稿，新一段只填入一次。
+`python3 tests/manual/real/run-cancel-transcribing.py` 使用真实 F9/F8、已知语音和 GTK 目标输入框，在结束录音后的不同时刻按 F8（含 F8 后立即 F9）。取消的文字不填入，后台记录 `discarded`。清理成功（`cleared`）后复用原页，没有收到文字（`empty`）时换页。新一段只填入一次。
 
 隔离回归（smoke）覆盖：迟到结果原页清除并保留可找回记录、F8 后立即 F9 排队、录音中取消、转写中手动编辑的保护，以及空闲 F8 处理旧草稿。

@@ -28,7 +28,10 @@ def check(screen, cache):
         hud.unlink(missing_ok=True)
         proc = subprocess.Popen(['/usr/bin/python3', '-m', 'dictate.overlay'], env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        for _ in range(100):
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(f'overlay exited during startup ({proc.returncode})')
             if hud.exists() and json.loads(hud.read_text())['shown']:
                 time.sleep(.3)
                 for win in root.query_tree().children:

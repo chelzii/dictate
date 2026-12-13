@@ -57,11 +57,17 @@ def probe(root, screen):
             title = 'fixture-' + str(i)
             script = (repo / 'tests/manual/real/desktop-fixture.py').read_text().replace('后台听写桌面验收', title).replace('/tmp/dictation-desktop-fixture.json', str(root / f'w{i}.json'))
             ps.append(subprocess.Popen(['/usr/bin/python3', '-c', script]))
-            for k in range(60):
+            # A fresh runner may still be building font caches on the first GTK launch.
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                if ps[-1].poll() is not None:
+                    raise AssertionError(f'{title} exited before showing its window ({ps[-1].returncode})')
                 w = next((w for w in d.root.query_tree().children if w.get_wm_name() == title), None)
                 if w and w.get_attributes().map_state == X.IsViewable:
                     break
                 time.sleep(0.05)
+            else:
+                raise AssertionError(f'{title} did not become visible on {screen}')
             wins.append(w)
         a = focus(0)
         deliver('baseline', a)

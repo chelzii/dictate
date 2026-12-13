@@ -221,7 +221,11 @@ class BufferedMic:
         self.stop_reason = None
         self.ready = False
         self.sent_stop = False
-        self.data = bytearray()
+        # One buffer, one read cursor. Keep already played samples until delivery is confirmed.
+        # Reserve a short lead-in so the browser can attach before the first speech sample.
+        self.pcm = bytearray(self.BYTES_PER_SECOND // 12)
+        self.offset = 0
+        self.detached = False
         self.samples = 0
         self.peak = 0
         self.first_ms = None
@@ -232,17 +236,43 @@ class BufferedMic:
             ['stdbuf', '-o0', 'pw-record', '--target', source, *self.FORMAT, *mapping, '-'],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         try:
-            # A source, never a speaker. No default-device changes or moving other Chrome streams.
-            props = ('{ media.class=Audio/Source node.virtual=true priority.session=1 '
-                     f'node.name={name} node.description={name} }}')
-            self.output = subprocess.Popen(
-                ['pw-cat', '--playback', '--target', '0', '-P', props, *self.FORMAT, '-'],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
-                pipesize=4096)
-            os.set_blocking(self.output.stdin.fileno(), False)
+            self.open_output()
         except OSError:
             self.close()
             raise
+
+    def open_output(self):
+        # A source, never a speaker. No default-device changes or moving other Chrome streams.
+        props = ('{ media.class=Audio/Source node.virtual=true priority.session=1 '
+                 f'node.name={self.name} node.description={self.name} }}')
+        self.output = subprocess.Popen(
+            ['pw-cat', '--playback', '--target', '0', '-P', props, *self.FORMAT, '-'],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+            pipesize=4096)
+        os.set_blocking(self.output.stdin.fileno(), False)
+
+    @property
+    def data(self):
+        return memoryview(self.pcm)[self.offset:]
+
+    def replay(self, key_at):
+        # Never reopen (or even enumerate) physical inputs for a retry.
+        self.name = 'Dictate-' + os.urandom(8).hex()
+        self.open_output()
+        self.offset = 0
+        self.ready = self.sent_stop = self.detached = False
+        self.key_at = self.stop_at = key_at
+        self.started = time.monotonic()
+        self.stop_reason = 'replay'
+
+    def detach(self):
+        if self.output:
+            self.output.kill()
+            self.output.wait()
+            self.output.stdin.close()
+            self.output = None
+        self.ready = False
+        self.detached = True
 
     @classmethod
     def open(cls, key_at, *, routes=None, mode='auto'):
@@ -284,7 +314,7 @@ class BufferedMic:
         self.last_read = time.monotonic()
         if self.first_ms is None:
             self.first_ms = round((time.time() - self.key_at) * 1000)
-        self.data.extend(chunk)
+        self.pcm.extend(chunk)
         self.samples += len(chunk)
         self.peak = max(self.peak, max(map(abs, array.array('h', chunk))))
         if self.samples >= self.BYTES_PER_SECOND // 25:
@@ -296,12 +326,10 @@ class BufferedMic:
     def play(self):
         self.ready = True
         self.last_write = time.monotonic()
-        # Allow the browser's recorder to attach before the first speech sample arrives.
-        self.data[:0] = bytes(self.BYTES_PER_SECOND // 12)
 
     def write(self):
-        count = os.write(self.writer(), self.data[:4096])
-        del self.data[:count]
+        count = os.write(self.writer(), self.pcm[self.offset:self.offset + 4096])
+        self.offset += count
         self.last_write = time.monotonic()
 
     def finish(self, key_at, reason=None):
@@ -310,25 +338,26 @@ class BufferedMic:
         self.stop_at = key_at
         self.stop_reason = reason
         self.capture.kill()
-        self.data.extend(self.capture.communicate()[0])
+        self.pcm.extend(self.capture.communicate()[0])
         self.capture = None
         # Push the last spoken samples past the pipe and device buffers before clicking Finish.
-        self.data.extend(bytes(self.BYTES_PER_SECOND // 5))
+        self.pcm.extend(bytes(self.BYTES_PER_SECOND // 5))
 
     def check(self):
         now = time.monotonic()
         if self.capture and now - self.last_read > 3:
             raise OSError('未收到本机麦克风数据')
-        if self.output.poll() is not None or (self.writer() is not None and now - self.last_write > 3):
-            raise OSError('网页未接收虚拟麦克风的声音')
-        if (not self.ready and now - self.started > 95) or len(self.data) > 96 * self.BYTES_PER_SECOND:
-            raise OSError('等待网页接入超时')
+        if self.output and (self.output.poll() is not None or
+                            (self.writer() is not None and now - self.last_write > 3)):
+            raise BrokenPipeError('网页未接收虚拟麦克风的声音')
+        if len(self.pcm) > 482 * self.BYTES_PER_SECOND:
+            raise OSError('录音超过 8 分钟上限')
 
     def close(self):
-        self.data.clear()
-        for proc in (self.capture, self.output):
-            if proc:
-                proc.kill()
-                proc.wait()
-                (proc.stdout or proc.stdin).close()
-        self.capture = self.output = None
+        self.pcm.clear()
+        self.detach()
+        if self.capture:
+            self.capture.kill()
+            self.capture.wait()
+            self.capture.stdout.close()
+            self.capture = None

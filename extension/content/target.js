@@ -1,5 +1,5 @@
 (() => {
-  const BUILD='editing-3';
+  const BUILD='editing-4';
   if (globalThis.__backgroundDictationTarget?.build===BUILD) return;
   globalThis.__backgroundDictationTarget?.dispose?.();
   const snapshots = new Map();
@@ -36,58 +36,99 @@
       const editor = el.closest('[contenteditable="true"],[contenteditable=""],[contenteditable="plaintext-only"]');
       const sel = window.getSelection();
       if (!editor || !sel?.rangeCount || !editor.contains(sel.anchorNode) || !editor.contains(sel.focusNode)) throw Error('目前支持文本框和常规可编辑区域。');
-      snapshots.set(token, {url:location.href, el:editor, kind:'editable', original:editor.textContent, range:sel.getRangeAt(0).cloneRange()});
+      const {startContainer,startOffset,endContainer,endOffset}=sel.getRangeAt(0);
+      // A live cloned Range can silently move to the parent when an editor re-renders.
+      const range=new StaticRange({startContainer,startOffset,endContainer,endOffset});
+      snapshots.set(token,{url:location.href,el:editor,kind:'editable',original:editor.innerHTML,range});
     }
     return {ok:true};
   }
   function validate(s) {
     if (!s?.el.isConnected || s.url !== location.href) throw Error('原网页或输入框已改变，未自动插入。');
-    // Switching tabs blurs the document, but its active editor and caret must still match.
-    const current = active();
-    if (current !== s.el && !s.el.contains(current)) throw Error('输入焦点已改变，文字已保留在扩展面板。');
-    if (s.el.disabled || s.el.readOnly || s.el.matches(':disabled') ||
-        (s.kind==='value' ? s.el.type!==s.type : !s.el.isContentEditable))
+    const el=s.el;
+    if (el.disabled || el.readOnly || el.matches(':disabled') ||
+        (s.kind==='value' ? el.type!==s.type : !el.isContentEditable))
       throw Error('原输入框不可编辑，未自动插入。');
+    if ((s.kind==='value' ? el.value : el.innerHTML)!==s.original)
+      throw Error('原输入框内容已改变，文字已保留在扩展面板。');
+    if (s.range && (!el.contains(s.range.startContainer) || !el.contains(s.range.endContainer)))
+      throw Error('原编辑器选区已失效。');
   }
-  function insert(token, text) {
-    const s = snapshots.get(token);
-    validate(s);
-    if (s.kind === 'value') {
-      if (s.el.value !== s.original || s.el.selectionStart !== s.start || s.el.selectionEnd !== s.end) throw Error('输入内容或光标已改变，文字已保留在扩展面板。');
-      const next = s.original.slice(0,s.start) + text + s.original.slice(s.end);
-      if (s.el.maxLength >= 0 && next.length > s.el.maxLength) throw Error('转写结果超过输入框长度限制，请从扩展面板复制。');
-      // Honor application cancellation once, before any native or fallback mutation.
-      if (!s.el.dispatchEvent(new InputEvent('beforeinput',{bubbles:true,cancelable:true,inputType:'insertText',data:text}))) throw Error('网页阻止了插入，请从扩展面板复制。');
-      validate(s);
-      if (s.el.value !== s.original || s.el.selectionStart !== s.start || s.el.selectionEnd !== s.end) throw Error('网页处理插入时改变了内容或光标，文字已保留在扩展面板。');
+  function sameSelection(s) {
+    if (active()!==s.el) return false;
+    if (s.kind==='value') return s.el.selectionStart===s.start && s.el.selectionEnd===s.end;
+    const sel=window.getSelection();
+    if (!sel?.rangeCount) return false;
+    const now=sel.getRangeAt(0),saved=s.range;
+    return now.startContainer===saved.startContainer && now.startOffset===saved.startOffset &&
+      now.endContainer===saved.endContainer && now.endOffset===saved.endOffset;
+  }
+  function beforeInsert(s,text) {
+    const event=new InputEvent('beforeinput',{bubbles:true,composed:true,cancelable:true,
+      inputType:'insertText',data:text,targetRanges:s.range?[s.range]:[]});
+    if (!s.el.dispatchEvent(event)) throw Error('网页阻止了插入，请从扩展面板复制。');
+    validate(s); // the handler may have changed the editor or moved focus
+  }
+  function notify(el,text) {
+    el.dispatchEvent(new InputEvent('input',{bubbles:true,composed:true,inputType:'insertText',data:text}));
+  }
+  function insertValue(s,text) {
+    const {el,start,end,original}=s;
+    const next=original.slice(0,start)+text+original.slice(end);
+    if (el.maxLength>=0 && next.length>el.maxLength) throw Error('转写结果超过输入框长度限制，请从扩展面板复制。');
+    beforeInsert(s,text);
+    // execCommand acts on the live selection. Only use it when it still belongs to us.
+    if (document.hasFocus() && sameSelection(s)) {
       let inputSeen=false;
       const observed=()=>{inputSeen=true;};
-      s.el.addEventListener('input',observed);
+      el.addEventListener('input',observed);
       try { document.execCommand('insertText',false,text); }
-      catch {} // Unsupported browser/editor: use the guarded setter fallback below.
-      finally { s.el.removeEventListener('input',observed); }
-      if (s.el.value === next) {
-        // Native editing normally emits input and keeps the browser's undo history.
-        if (!inputSeen) s.el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
-      } else {
-        // Do not overwrite partial native edits or an application's synchronous rewrite.
-        if (s.el.value !== s.original || inputSeen) throw Error('网页改变了插入结果，文字已保留在扩展面板。');
-        validate(s);
-        const proto = s.el.matches('textarea') ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        Object.getOwnPropertyDescriptor(proto,'value').set.call(s.el,next);
-        s.el.setSelectionRange(s.start+text.length,s.start+text.length);
-        s.el.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));
+      catch {} // Unsupported native editing falls back to the captured element.
+      finally { el.removeEventListener('input',observed); }
+      if (el.value===next) {
+        if (!inputSeen) notify(el,text);
+        return;
       }
-    } else {
-      if (s.el.textContent !== s.original) throw Error('编辑器内容已改变，文字已保留在扩展面板。');
-      const sel = window.getSelection();
-      if (!sel?.rangeCount) throw Error('编辑器选区已失效。');
-      const now = sel.getRangeAt(0);
-      if (now.compareBoundaryPoints(Range.START_TO_START,s.range) || now.compareBoundaryPoints(Range.END_TO_END,s.range)) throw Error('编辑器光标已改变，文字已保留在扩展面板。');
-      const wasCollapsed = now.collapsed;
-      if (!document.execCommand('insertText',false,text) || (s.el.textContent===s.original && wasCollapsed))
-        throw Error('编辑器未确认插入，请检查原网页。');
+      if (inputSeen) throw Error('网页改变了插入结果，文字已保留在扩展面板。');
+      validate(s);
     }
+    // Never focus the old field. Rebase a moved caret instead of replacing its new selection.
+    const unchanged=el.selectionStart===start && el.selectionEnd===end;
+    el.setRangeText(text,start,end,unchanged?'end':'preserve');
+    notify(el,text);
+  }
+  function insertRich(s,text) {
+    const {el,range}=s;
+    if (document.hasFocus() && sameSelection(s)) {
+      if (!document.execCommand('insertText',false,text) || (el.innerHTML===s.original && range.collapsed))
+        throw Error('编辑器未确认插入，请检查原网页。');
+      return;
+    }
+    beforeInsert(s,text);
+    // Work on a private Range. Installing it in window.getSelection() can focus the
+    // old editor, clear a user's selected text elsewhere, or switch the active frame.
+    if (range.startContainer===range.endContainer && range.startContainer.nodeType===Node.TEXT_NODE) {
+      range.startContainer.replaceData(range.startOffset,range.endOffset-range.startOffset,text);
+    } else {
+      const edit=document.createRange();
+      edit.setStart(range.startContainer,range.startOffset);
+      edit.setEnd(range.endContainer,range.endOffset);
+      edit.deleteContents();
+      edit.insertNode(document.createTextNode(text));
+    }
+    notify(el,text);
+  }
+  async function insert(token,text) {
+    const s=snapshots.get(token);
+    validate(s);
+    if (s.kind==='value') insertValue(s,text);
+    else insertRich(s,text);
+    // Let synchronous framework updates and editor mutation observers settle.
+    await Promise.resolve();
+    if (!s.el.isConnected || (s.kind==='value'
+        ? s.el.value!==s.original.slice(0,s.start)+text+s.original.slice(s.end)
+        : s.range.collapsed && s.el.innerHTML===s.original))
+      throw Error('网页未保留插入内容，请检查原输入框。');
     snapshots.delete(token);
     return {ok:true};
   }

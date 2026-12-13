@@ -28,13 +28,35 @@
     return buttons().map(el=>({el,label:label(el)})).filter(({el,label:text})=>
       !excluded.test(text) && !el.closest('dialog,[role="dialog"],[role="alertdialog"],[aria-disabled="true"]'));
   }
+  // Never use a generic chat/regenerate action. The button must identify dictation
+  // or belong to an error explicitly about a voice transcription.
+  const retryLabel=/^(?:retry (?:dictation|transcription|audio transcription)|(?:重试|重新)(?:听写|转写|转录)(?:音频)?|(?:dictation|transcription)-retry(?:-button)?)$/i;
+  function retryButton(items) {
+    const matches=items.filter(({el,label:text})=>{
+      if(!/retry|try again|重试|重新|再试一次/i.test(text))return false;
+      if(el.closest('article,[data-message-author-role]') || (el.form && el.type==='submit'))return false;
+      const labels=['aria-label','title','data-testid'].map(k=>el.getAttribute(k)?.trim());
+      labels.push(el.textContent?.trim());
+      if(labels.some(l=>l && retryLabel.test(l)))return true;
+      if(!labels.some(l=>l && /^(?:retry|try again|重试|再试一次|重新尝试)$/i.test(l)))return false;
+      const scope=el.closest('[role="alert"],[role="status"],[data-testid*="transcription"],[data-testid*="dictation"]') ||
+        (recordingRoot?.contains(el)?recordingRoot:null);
+      if(!scope)return false;
+      if(/transcription|dictation/i.test(scope.getAttribute('data-testid') || ''))return true;
+      const message=scope.innerText;
+      return /transcri(?:be|ption)|dictation|听写|转录|转写|语音识别/i.test(message) &&
+        /fail|error|couldn.t|unable|went wrong|失败|错误|无法|出错|中断/i.test(message);
+    });
+    return matches.length===1?matches[0].el:null;
+  }
   function find(action, selectors={}, items=scan()) {
+    if(action==='retry')return retryButton(items);
     if (selectors[action]) {
       const matches = items.filter(({el})=>el.matches(selectors[action]));
       if (matches.length > 1) throw Error(`自定义 ${action} 选择器必须匹配唯一可用按钮，现在匹配 ${matches.length} 个。`);
       return matches[0]?.el || null;
     }
-    const isStart = text => patterns.start.test(text) && !patterns.finish.test(text) && !patterns.cancel.test(text);
+    const isStart = text => !/retry|重试|重新/i.test(text) && patterns.start.test(text) && !patterns.finish.test(text) && !patterns.cancel.test(text);
     const matches = items.filter(({label:text}) => patterns[action].test(text) && (action !== 'start' || isStart(text)));
     if (matches.length === 1) return matches[0].el;
     if (matches.length > 1) throw Error(`找到多个 ${action} 按钮，请在扩展面板设置选择器。`);
@@ -68,9 +90,11 @@
   }
   function click(action,selectors,expectedEdits=userEdits) {
     const el=find(action,selectors);
+    if(action==='retry' && (!el || text()?.trim() || find('finish',selectors)))return false;
     if(!el)throw Error(`未找到 ${action} 听写按钮。`);
     if(action!=='cancel' && (userEdits!==expectedEdits || (action==='start' && text()?.trim())))
       throw Error('听写页已被编辑，保留原文。');
+    if((action==='start' || action==='finish') && retryButton(scan()))throw Error('听写页已有待重试的录音，请先处理。');
     if(action==='start'){
       stopWatching();
       recordingRoot=el.closest('form') || el.closest(composerRoot) || el.parentElement;
@@ -81,9 +105,9 @@
   }
   function state(selectors) {
     const items=scan();
-    return {text:text(),start:!!find('start',selectors,items),finish:!!find('finish',selectors,items),cancel:!!find('cancel',selectors,items),visibility:document.visibilityState,focus:document.hasFocus(),userEdits};
+    return {text:text(),retry:!!retryButton(items),start:!!find('start',selectors,items),finish:!!find('finish',selectors,items),cancel:!!find('cancel',selectors,items),visibility:document.visibilityState,focus:document.hasFocus(),userEdits};
   }
-  const signature = st => JSON.stringify([st.text,st.start,st.finish,st.cancel,st.userEdits]);
+  const signature = st => JSON.stringify([st.text,st.start,st.finish,st.cancel,st.retry,st.userEdits]);
 
   // A manually bound page may still be awaiting microphone permission after F8.
   // Cancel its late start, but never a subsequent intentional recording.

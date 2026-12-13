@@ -19,6 +19,13 @@ globalThis.deliveries=[];
 globalThis.__mockDesktop=()=>{
   clearTimeout(reconnectTimer);
   nativePort={postMessage(m){
+    if(m.type==='replay-audio'){
+      const p=nativePending.get(m.requestId);
+      clearTimeout(p.timeout);
+      nativePending.delete(m.requestId);
+      p.resolve({ok:true,mic:globalThis.testReplayLabel});
+      return;
+    }
     if(!['insert','history','retain'].includes(m.type))return;
     deliveries.push(m);
     if(m.type==='insert'){
@@ -58,7 +65,13 @@ const version=await (await fetch(endpoint+'/json/version')).json();const browser
 const {id:extensionId}=await browser.call('Extensions.loadUnpacked',{path:extension});
 async function tab(url){const t=await(await fetch(endpoint+'/json/new?'+encodeURIComponent(url),{method:'PUT'})).json();return {id:t.id,cdp:await connect(t.webSocketDebuggerUrl)};}
 const backend=await tab('about:blank');
-backend.cdp.on('Fetch.requestPaused',p=>{backend.cdp.call('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/html; charset=utf-8'}],body:Buffer.from(mock).toString('base64')}).catch(()=>{});});
+let failedLoads=0;
+backend.cdp.on('Fetch.requestPaused',p=>{
+  if(failedLoads>0){
+    failedLoads--;
+    return backend.cdp.call('Fetch.failRequest',{requestId:p.requestId,errorReason:'InternetDisconnected'});
+  }
+  backend.cdp.call('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/html; charset=utf-8'}],body:Buffer.from(mock).toString('base64')}).catch(()=>{});});
 await backend.cdp.call('Fetch.enable',{patterns:[{urlPattern:'https://chatgpt.com/*',resourceType:'Document'}]});await backend.cdp.call('Page.navigate',{url:'https://chatgpt.com/'});await pause(300);
 await tab('chrome-extension://'+extensionId+'/popup/popup.html');
 let worker;for(let i=0;i<40;i++){const ts=(await browser.call('Target.getTargets')).targetInfos;const t=ts.find(t=>t.type==='service_worker' && t.url.includes(extensionId));if(t){worker=await connect('ws://127.0.0.1:'+port+'/devtools/page/'+t.targetId);break;}await pause(100);}assert(worker,'Extension service worker running');
@@ -88,7 +101,7 @@ await foreground.cdp.call('Input.dispatchKeyEvent',{type:'keyUp',key:'z',code:'K
 assert.equal(await evaluate(foreground.cdp,'target.value'),'开头结尾','native Ctrl+Z restores pre-dictation value');
 console.log('PASS actual Ctrl+Z undoes input insertion');
 
-await evaluate(foreground.cdp,"target.focus();target.setSelectionRange(0,0)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));await evaluate(foreground.cdp,"target.value='用户修改的新文字'");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal(await evaluate(foreground.cdp,'target.value'),'用户修改的新文字');assert.equal((await state()).lastResult,'今天的工作已经完成。');assert.match((await state()).lastStatus,/焦点|内容或光标已改变/);console.log('PASS changed input preserved, transcript available for copying');
+await evaluate(foreground.cdp,"target.focus();target.setSelectionRange(0,0)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));await evaluate(foreground.cdp,"target.value='用户修改的新文字'");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal(await evaluate(foreground.cdp,'target.value'),'用户修改的新文字');assert.equal((await state()).lastResult,'今天的工作已经完成。');assert.match((await state()).lastStatus,/焦点|内容已改变/);console.log('PASS changed input preserved, transcript available for copying');
 await foreground.cdp.call('Page.bringToFront');await evaluate(foreground.cdp,"area.focus();area.setSelectionRange(0,0)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal((await invoke('cancel')).ok,true);assert.equal(await evaluate(backend.cdp,'stream.getAudioTracks()[0].readyState'),'ended');assert.equal(await evaluate(foreground.cdp,'area.value'),'');console.log('PASS cancel stops recording and does not insert');
 await evaluate(foreground.cdp,"editable.focus();const selection=window.getSelection();const range=document.createRange();range.selectNodeContents(editable);range.collapse(false);selection.removeAllRanges();selection.addRange(range)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal(await evaluate(foreground.cdp,'editable.textContent'),'原文今天的工作已经完成。');console.log('PASS contenteditable insertion');
 await evaluate(worker,"chrome.storage.local.set({recordLimitMs:1500})");await evaluate(foreground.cdp,"area.value='';area.focus();area.setSelectionRange(0,0)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));for(let i=0;i<50 && (await state()).dictationSession;i++)await pause(100);assert.equal(await evaluate(foreground.cdp,'area.value'),'今天的工作已经完成。','recording limit transcribes instead of discarding');assert.equal((await state()).lastTiming.autoFinish,'limit');await evaluate(worker,"chrome.storage.local.remove('recordLimitMs')");console.log('PASS recording limit auto-finishes and transcribes');
@@ -117,6 +130,61 @@ await foreground.cdp.call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'z',co
 await foreground.cdp.call('Input.dispatchKeyEvent',{type:'keyUp',key:'z',code:'KeyZ',windowsVirtualKeyCode:90,modifiers:2});
 assert.equal(await evaluate(foreground.cdp,'area.value'),'');
 console.log('PASS textarea Ctrl+Z and single input notification');
+// Blurring the original editor must not re-target the active element.
+const front=expr=>evaluate(foreground.cdp,expr);
+const phrase='今天的工作已经完成。';
+await prepareArea();
+await front("area.value='前原文后';area.setSelectionRange(1,3);inputCount=0");
+assert((await invoke('toggle')).ok);
+const blurFinish=invoke('toggle');
+await pause(65);
+for(const type of ['mousePressed','mouseReleased'])
+  await foreground.cdp.call('Input.dispatchMouseEvent',{type,x:530,y:280,button:'left',clickCount:1});
+assert(await front('document.activeElement===document.body'));
+await blurFinish;
+assert.deepEqual(await front('[area.value,inputCount,document.activeElement===document.body]'),['前'+phrase+'后',1,true]);
+console.log('PASS click on page whitespace preserves original range and leaves focus outside');
+
+await prepareArea();
+await front("area.value='甲乙';area.setSelectionRange(1,1)");
+assert((await invoke('toggle')).ok);
+await front("target.value='另一个输入框';target.focus();target.setSelectionRange(1,4)");
+await invoke('toggle');
+assert.deepEqual(await front('[area.value,target.value,target.selectionStart,target.selectionEnd,document.activeElement===target]'),
+  ['甲'+phrase+'乙','另一个输入框',1,4,true]);
+console.log('PASS another input retains its focus, text and selection');
+
+await prepareArea();
+await front("area.value='01234';area.setSelectionRange(1,1)");
+assert((await invoke('toggle')).ok);
+await front('area.setSelectionRange(3,4)');
+await invoke('toggle');
+assert.deepEqual(await front('[area.value,area.value.slice(area.selectionStart,area.selectionEnd)]'),['0'+phrase+'1234','3']);
+console.log('PASS moved selection in original textarea is preserved and insertion uses the original caret');
+
+await front(`editable.innerHTML='<p><strong>开头结尾</strong></p>';editable.focus();
+  getSelection().collapse(editable.querySelector('strong').firstChild,2);window.richInputs=0;editable.oninput=()=>richInputs++`);
+assert((await invoke('toggle')).ok);
+await front("target.focus();target.setSelectionRange(2,3)");
+await invoke('toggle');
+assert.deepEqual(await front('[editable.innerHTML,richInputs,document.activeElement===target,target.selectionStart,target.selectionEnd]'),
+  ['<p><strong>开头'+phrase+'结尾</strong></p>',1,true,2,3]);
+console.log('PASS blurred rich editor keeps formatting and never steals focus or selection');
+
+for (const mode of ['veto','replace','readonly']){
+  await front("editable.innerHTML='<p>原文</p>';editable.focus();getSelection().collapse(editable.firstChild.firstChild,1)");
+  assert((await invoke('toggle')).ok);
+  await front("target.focus()");
+  if(mode==='veto')await front("editable.addEventListener('beforeinput',e=>e.preventDefault(),{once:true})");
+  if(mode==='replace')await front("editable.innerHTML='<p>原文</p>'");
+  if(mode==='readonly')await front("editable.contentEditable='false'");
+  await invoke('toggle');
+  assert.deepEqual(await front('[editable.textContent,document.activeElement===target]'),['原文',true]);
+  assert.equal((await state()).lastTiming.outcome,'error');
+  await front("editable.contentEditable='true'");
+}
+console.log('PASS cancelled beforeinput, replaced rich nodes and read-only fields preserve the original');
+
 // Keep the full text-quiet window for late chunks; count already observed quiet time.
 await prepareArea();await evaluate(backend.cdp,"window.renderMode='late'");
 assert.equal((await invoke('toggle')).ok,true);await invoke('toggle');
@@ -164,7 +232,9 @@ const values=await frameAction(host,'frameTarget.value');assert(values.some(v=>v
 }
 await focusFrame('localhost');assert.equal((await invoke('toggle')).ok,true);
 await evaluate(foreground.cdp,'mainTarget.focus()');await invoke('toggle');
-assert.match((await state()).lastStatus,/焦点/);
+assert.equal((await state()).lastStatus,'文字已填入原输入框。');
+assert((await frameAction('localhost','frameTarget.value')).some(v=>v.result==='框今天的工作已经完成。今天的工作已经完成。'));
+assert(await evaluate(foreground.cdp,'document.activeElement===mainTarget && mainTarget.value==="主"'));
 await focusFrame('127.0.0.1');assert.equal((await invoke('toggle')).ok,true);
 await evaluate(foreground.cdp,"document.querySelector('iframe').src='/frame?new'");await pause(150);await invoke('toggle');
 assert.notEqual((await state()).lastStatus,'文字已填入原输入框。');
@@ -379,6 +449,17 @@ assert.equal(await evaluate(foreground.cdp,'editable.textContent'),'原文今天
 console.log('PASS contenteditable background delivery does not activate the old page');
 
 await resetBackend();
+await evaluate(foreground.cdp,`editable.innerHTML='<p><br></p>';editable.focus();
+  getSelection().collapse(editable.firstChild,0);`);
+assert((await desktop()).ok);
+await evaluate(foreground.cdp,"area.value='正在编辑';area.focus();area.setSelectionRange(1,3)");
+await switchWhileWaiting();
+assert.deepEqual(await evaluate(foreground.cdp,'[editable.textContent,area.value,area.selectionStart,area.selectionEnd,document.activeElement===area]'),
+ [phrase,'正在编辑',1,3,true]);
+assert.equal((await state()).lastTiming.outcome,'done');
+console.log('PASS blurred empty rich editor receives text after leaving its tab without refocusing');
+
+await resetBackend();
 assert((await desktop()).ok);
 await evaluate(foreground.cdp,"area.value='后续手改'");
 await switchWhileWaiting();
@@ -495,6 +576,116 @@ async function duringClear(cancelQueued){
 }
 await duringClear(false);await duringClear(true);
 console.log('PASS one next start during cleanup, cancellation, stale session rejection');
+
+// Network trouble can precede F9, start mid-transcription or recur on a warm page.
+const online=async value=>work(`Object.defineProperty(navigator,'onLine',{configurable:true,value:${value}});
+  self.dispatchEvent(new Event('${value?'online':'offline'}'))`);
+await resetBackend();
+const prevRecorded=await back('recorded');
+await online(false);
+const waitingOffline=desktop();
+await pause(250);
+assert.equal(await back('recorded'),prevRecorded);
+await invoke('cancel');
+assert.match((await waitingOffline).error,/取消/);
+await online(true);
+assert.equal((await state()).backendTabId,backendId);
+assert.equal(await back('recorded'),prevRecorded);
+console.log('PASS cancelling offline startup releases the task without a late recording');
+
+await resetBackend();
+await work(`globalThis.testReplayLabel=${JSON.stringify(testDevice.label)}`);
+const sessionStart=()=>work("__testRun('toggle',null,{mic:testReplayLabel,sessionId:'offline-stop'})");
+const sessionEnd=()=>work("__testRun('finish-mic',null,{finishMic:testReplayLabel,sessionId:'offline-stop',inputAudio:{issue:'ok'}})");
+await back('window.submitCount=0;finish.onclick=()=>{submitCount++;realFinish()}');
+assert((await sessionStart()).ok);
+await online(false);
+const held=sessionEnd();
+await pause(350);
+assert.equal((await state()).dictationSession.phase,'waiting');
+assert.deepEqual(await back("[submitCount,stream.getAudioTracks()[0].readyState]"),[0,'ended']);
+await online(true);
+assert((await held).ok);
+assert.equal((await state()).dictationSession.phase,'recording');
+assert((await sessionEnd()).ok);
+assert.equal((await state()).lastTiming.offlineReplay,true);
+assert.equal(await back('submitCount'),1);
+assert.equal((await state()).backendTabId,backendId);
+console.log('PASS known outage before submit shuts down input and submits just once on recovery');
+
+await resetBackend();
+const beforeRetry=await back('recorded');
+const retryUI=`window.tries=0;window.bad=0;
+  finish.onclick=()=>{
+    stop();
+    const error=document.createElement('div');error.role='alert';error.id='failure';
+    error.innerHTML='语音转写失败 <button type="button">重试</button>';
+    error.querySelector('button').onclick=()=>{tries++;error.remove();setTimeout(()=>ed.textContent='重试成功',150)};
+    document.body.append(error);
+  }`;
+await back(retryUI);
+const count=await work("deliveries.length");
+assert((await desktop()).ok);
+await online(false);
+const waitingRetry=desktop();
+await pause(1100);
+assert.equal(await back('tries'),0);
+await online(true);
+assert((await waitingRetry).ok);
+assert.equal((await state()).lastTiming.webRetries,1);
+assert.equal((await state()).backendTabId,backendId);
+assert.deepEqual(await back('[tries,recorded,sent]'),[1,beforeRetry+1,0]);
+assert.equal(await work('deliveries.length'),count+1);
+assert.equal(await work('deliveries.at(-1).text'),'重试成功');
+console.log('PASS offline transcription waits and retries in place once without another recording');
+
+await resetBackend();
+await back(retryUI);
+assert((await desktop()).ok);
+const cancelledRetry=desktop();
+await pause(200);
+await invoke('cancel');
+assert.match((await cancelledRetry).error,/取消/);
+await pause(900);
+assert.equal(await back('tries'),0);
+await back('failure.remove()');
+await discardDone();
+console.log('PASS F8 during retry backoff prevents any click or paste');
+
+await resetBackend();
+await back(`finish.onclick=()=>{
+  stop();const el=document.createElement('article');el.id='unrelated';
+  el.innerHTML='<div role="alert">Transcription error<button type="button">Retry</button></div><button aria-label="Retry transcription">Retry</button>';
+  el.onclick=()=>bad++;document.body.append(el);
+  const b=document.createElement('button');b.textContent='Retry';b.onclick=()=>bad++;b.id='chatRetry';document.body.append(b);
+}`);
+assert((await desktop()).ok);
+assert.match((await desktop()).error,/未返回文字/);
+assert.equal(await back('bad'),0);
+await back('unrelated.remove();chatRetry.remove()');
+console.log('PASS ordinary Retry and retry inside chat messages are never clicked');
+
+await resetBackend();
+await back(`window.tries=0;finish.onclick=()=>{
+  stop();const b=document.createElement('button');b.id='persistentRetry';b.type='button';
+  b.textContent='Retry transcription';b.onclick=()=>tries++;document.body.append(b);
+}`);
+assert((await desktop()).ok);
+assert.match((await desktop()).error,/重试后仍未成功/);
+assert.deepEqual(await back('[tries,sent]'),[3,0]);
+await back('persistentRetry.remove()');
+console.log('PASS retry budget stops at three attempts and preserves an unresolved result');
+
+await resetBackend();
+failedLoads=2;
+await backend.cdp.call('Page.navigate',{url:'https://chatgpt.com/'});
+await pause(300);
+assert((await desktop()).ok);
+assert((await desktop()).ok);
+assert.equal((await state()).backendTabId,backendId);
+assert.equal((await state()).lastTiming.pageReloads,2);
+await back("window.realStart=start.onclick;window.realFinish=finish.onclick;window.ed=document.querySelector('[data-composer-markdown]')");
+console.log('PASS two failed Chrome navigations recover in the original tab');
 
 await resetBackend();
 assert((await desktop()).ok);

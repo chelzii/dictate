@@ -586,6 +586,10 @@ class Capsule:
         if phase == 'error' and message.get('retryInsert'):
             linger = 0
             self.hint.set_markup('<b>F8</b> 重新插入   点击复制')
+        elif phase == 'error' and message.get('retryAudio'):
+            linger = 0
+            self.hint.set_markup('<b>F8</b> 重试录音   <b>F9</b> 重新录')
+            message['detail'] = status + ' 录音暂存 10 分钟，重试前请选好输入框。'
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
         elif changed or not recording:

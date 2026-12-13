@@ -237,7 +237,7 @@ class DesktopRegressionTests(unittest.TestCase):
     def setUp(self):
         self.d = Daemon.__new__(Daemon)
         d = self.d
-        d.settings = {'sleeping': False, 'autoStopOnPause': True}
+        d.settings = {'sleeping': False, 'autoStopOnPause': True, 'sounds': False}
         d.record, d.show, d.save_settings, d.command = Mock(), Mock(), Mock(), Mock()
         d.root, d.d, d.panel, d.cancel_code = Mock(), Mock(), Mock(), 8
         d.extension_ready = d.closing = False
@@ -268,7 +268,7 @@ class DesktopRegressionTests(unittest.TestCase):
         d.settings['instantMic'] = True
         d.phase, d.recording, d.pending = 'idle', None, None
         mic = start.return_value
-        mic.name, mic.stop_at, mic.sent_stop = 'Dictate-test', None, False
+        mic.name, mic.stop_at, mic.sent_stop, mic.detached = 'Dictate-test', None, False, False
         d.on_key('toggle', key_at=123)
         start.assert_called_once_with(123, routes=None, mode='auto')
         d.command.assert_called_once_with('toggle', target=self.target, keyAt=123000, mic=mic.name)
@@ -303,7 +303,7 @@ class DesktopRegressionTests(unittest.TestCase):
 
     def test_cancel_discards_queued_audio_and_command(self):
         d = self.d
-        d.live = mic = Mock()
+        d.live = mic = Mock(detached=False)
         d.pending = {'action':'toggle'}
         d.on_key('cancel')
         mic.close.assert_called_once()
@@ -335,9 +335,83 @@ class DesktopRegressionTests(unittest.TestCase):
                 mic.write()
         self.assertEqual(actual.strip(b'\0'), b'ab'*2500+b'cd'*300+b'ef'*200)
         self.assertTrue(actual.endswith(bytes(4000)))
-        mic.close()
+        mic.detach()
         output.kill.assert_called_once()
+        launch.side_effect = [Mock()]
+        with patch('os.set_blocking'):
+            mic.replay(2)
+        self.assertNotEqual(mic.name, 'Dictate-test')
+        self.assertIsNone(mic.fileno())
+        self.assertEqual(launch.call_args.args[0][0], 'pw-cat')
+        self.assertEqual(launch.call_count, 3)
+        mic.play()
+        self.assertEqual(mic.data, actual)  # no extra leading/trailing silence
+        mic.close()
         self.assertFalse(mic.data)
+
+    def test_bridge_loss_during_speech_keeps_input_until_second_f9(self):
+        d = self.d
+        d.pending_insert, d.pending, d.phase = None, None, 'recording'
+        d.live = mic = Mock(stop_at=None, first_ms=8)
+        mic.detach.side_effect = lambda: setattr(mic, 'detached', True)
+        mic.finish.side_effect = lambda *args: setattr(mic, 'stop_at', 12)
+        d.bridge = Mock()
+        d.drop_bridge()
+        mic.close.assert_not_called()
+        self.assertIs(d.live, mic)
+        d.on_key('toggle', key_at=12)
+        self.assertIsNone(d.live)
+        self.assertIs(d.saved_audio, mic)
+        self.assertTrue(d.show.call_args.kwargs['retryAudio'])
+        d.on_bridge({'type':'mode','bufferedMic':True})
+        self.assertEqual(d.phase, 'error')
+        mic.data = b'pcm'
+        mic.name = 'Dictate-retry'
+        with patch.object(BufferedMic, 'open') as new_input:
+            d.on_key('cancel', key_at=22)
+            new_input.assert_not_called()
+        mic.replay.assert_called_once_with(22)
+        self.assertIsNone(d.retry_until)
+        self.assertIs(d.live, mic)
+        d.command.assert_called_with('toggle', target=self.target, keyAt=22000, mic=mic.name)
+
+    def test_failed_audio_expires_or_is_superseded(self):
+        for action in ('expire','toggle','sleep'):
+            d = self.d
+            d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
+            d.extension_ready = True
+            d.settings['sleeping'] = False
+            d.saved_audio = mic = Mock()
+            d.on_status({'phase':'error','status':'网络中断'})
+            self.assertTrue(d.retry_until)
+            if action == 'expire':
+                d.retry_until = -1
+                d.on_key('cancel')
+            elif action == 'sleep':
+                d.set_sleep(True)
+            else:
+                d.on_key('toggle')
+            mic.close.assert_called_once()
+            mic.replay.assert_not_called()
+            self.assertIsNone(d.saved_audio)
+            self.assertIsNone(d.retry_until)
+
+    def test_receiving_text_releases_audio_even_if_paste_failed(self):
+        d = self.d
+        d.live = mic = Mock(stop_at=9,first_ms=3)
+        d.phase,d.pending_insert = 'recording',None
+        d.on_status({'phase':'transcribing'})
+        self.assertIsNone(d.live)
+        self.assertIs(d.saved_audio, mic)
+        self.assertIsNone(d.retry_until)
+        d.paste = Mock(side_effect=ValueError('目标已更换'))
+        d.remember, d.send_bridge = Mock(),Mock()
+        d.complete_insert({'text':'返回结果'})
+        d.on_status({'phase':'error'})
+        self.assertEqual(d.pending_insert, '返回结果')
+        self.assertIsNone(d.saved_audio)
+        self.assertTrue(d.show.call_args.kwargs['retryInsert'])
+        mic.close.assert_called_once()
 
     def test_sleep_cancels_pending_wake(self):
         d = self.d

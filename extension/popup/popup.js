@@ -30,7 +30,7 @@ async function showSiteAccess(){
   const enabled=required || (await chrome.permissions.getAll()).origins?.includes(pattern);
   $('backgroundAccess').hidden=false;
   $('accessInfo').textContent=enabled
-    ? url.hostname+' 已启用。F9 开始时记住原输入框，转写后原位填入，不切换标签。'
+    ? url.hostname+' 已启用。按 F9 时记住原输入位置，点击别处或切换标签页后也可填回。'
     : '允许扩展访问 '+url.hostname+'，以后在本站按 F9 听写时，即可离开标签页等待结果。';
   const button=$('siteAccess');
   button.hidden=required;

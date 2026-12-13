@@ -31,6 +31,7 @@ from .config import (ACTIVE_PHASES, CACHE, CHROME_COMMAND, CHROME_PROFILE, CHROM
 from .clipboard import get_clipboard, set_clipboard
 from .protocol import Lines
 from .panel import Panel
+from .desktop import DesktopEditor
 from .audio import BufferedMic, Meter, read_flex_routes
 from .hotkeys import KEYS, LOCK_MASKS, same_target
 
@@ -70,6 +71,7 @@ def chrome_running():
 
 
 class Daemon:
+    editor = None
     live = None
     saved_audio = None         # stopped BufferedMic, no open devices
     retry_until = None
@@ -174,6 +176,7 @@ class Daemon:
         self.settings['sleeping'] = value
         self.save_settings()
         if value:
+            self.release_editor()
             self.deferred = self.retry_on_release = None
             self.f8_held = False
             self.forget_audio()
@@ -239,6 +242,11 @@ class Daemon:
             self.f9_held = True
         self.flush_insert()
 
+    def release_editor(self):
+        if self.editor:
+            self.editor.close()
+            self.editor = None
+
     def on_key(self, action, key_at=None):
         key_at = key_at or time.time()
         replay = action == 'cancel' and self.retry_until is not None and self.phase == 'error' and not self.closing
@@ -269,6 +277,7 @@ class Daemon:
                 return
             self.set_sleep(False)
         if action == 'cancel':
+            self.release_editor()
             if self.live or self.phase in ACTIVE_PHASES or self.deferred:
                 self.cancelled = True
             detached = self.live and self.live.detached
@@ -294,12 +303,17 @@ class Daemon:
             return
         fields = {'target': target, 'keyAt': int(key_at * 1000)}
         if start:
+            self.release_editor()
+            if not self.settings.get('copyOnly'):
+                self.editor = DesktopEditor.capture(self.d, target)
+                if self.editor:
+                    fields['target'] = dict(target, nativeEditor=True)
             self.session_id = self.live.name if self.live else os.urandom(12).hex()
             self.cancelled = False
             self.phase = 'starting'
             self.pending_insert = None
             self.mic_failure = self.detached_reason = None
-            self.record(firstAudioMs=self.live.first_ms if replay else None, bufferedMic=bool(self.live),
+            self.record(desktopBound=None, firstAudioMs=self.live.first_ms if replay else None, bufferedMic=bool(self.live),
                         pendingInsert=False, phase=self.phase,
                         inputAudio=self.live.quality.summary() if self.live else None,
                         status=('正在重试上一段录音…' if replay else
@@ -588,17 +602,29 @@ class Daemon:
                 copied = self.settings.get('copyOnly', False)
                 if held and not copied:
                     raise ValueError('快捷键仍按住，松开后按 F8 重新插入。')
+                bound = False
                 if copied:
                     set_clipboard(text)
                     self.restore = None
                 elif not message.get('web'):
-                    self.paste(text, message.get('target'))
+                    if self.editor:
+                        self.editor.insert(text)
+                        bound = True
+                        self.record(lastInsertLength=len(text), lastInsertAt=time.time(), desktopBound=True)
+                    elif (message.get('target') or {}).get('nativeEditor'):
+                        raise ValueError('桌面输入框的绑定已失效，请确认目标后按 F8。')
+                    else:
+                        self.paste(text, message.get('target'))
                 self.pending_insert = None
                 answer = {'ok': True, 'copied': copied}
+                if bound:
+                    answer['desktopBound'] = True
             except Exception as e:
                 if valid:
                     self.pending_insert = text
                 answer = {'ok': False, 'error': str(e)}
+        if not cancelled:
+            self.release_editor()
         self.send_bridge({'type': 'insert-result', 'requestId': message.get('requestId'), **answer})
         if valid:
             self.remember(text, 'cancelled' if cancelled else None)
@@ -614,6 +640,8 @@ class Daemon:
             phase = 'error'
             message = {'phase':phase, 'status':self.mic_failure, 'ok':False}
             self.mic_failure = None
+        if phase in ('done', 'copied', 'error', 'cancelled', 'cancelling', 'sleeping'):
+            self.release_editor()
         if phase == 'sleeping':
             self.set_sleep(True)
             return
@@ -676,6 +704,8 @@ class Daemon:
         elif phase == 'error':
             self.sound('error')
         extra = {k: message[k] for k in ['detail', 'fix', 'limitMs', 'retryInsert', 'retryAudio', 'elapsedMs'] if message.get(k)}
+        if self.editor and phase in ('recording', 'transcribing') and not (self.live and self.live.stop_at):
+            extra['detail'] = self.editor.hint()
         if phase == 'error' and self.pending_insert is not None:
             extra['retryInsert'] = True
         elif extra.get('fix') == 'copy':
@@ -861,6 +891,7 @@ class Daemon:
             if self.closing or self.sleeping:
                 return
             self.pending = None
+            self.release_editor()
             self.forget_audio()
             self.close_mic()
             if self.extension_ready:
@@ -934,6 +965,8 @@ class Daemon:
                              ('panel', self.panel.fileno()), ('meter', self.meter.fileno())]:
                 if fd is not None:
                     sources[fd] = name
+            if self.editor and self.editor.fileno() is not None:
+                sources[self.editor.fileno()] = 'editor'
             writer = self.live.writer() if self.live else None
             if self.live and self.live.fileno() is not None:
                 sources[self.live.fileno()] = 'capture'
@@ -965,6 +998,11 @@ class Daemon:
                         continue
                     for message in self.bridge_lines.feed(chunk):
                         self.on_bridge(message)
+                elif kind == 'editor' and self.editor and self.editor.fileno() == fd:
+                    self.editor.read_ready()
+                    self.record(desktopBound=self.editor.ready)
+                    if self.phase == 'recording' and not (self.live and self.live.stop_at):
+                        self.show('recording', detail=self.editor.hint())
                 elif kind == 'panel' and self.panel.fileno() == fd:
                     for message in self.panel.read():
                         self.on_panel(message)
@@ -982,6 +1020,7 @@ class Daemon:
                 self.on_status({'phase': 'error', 'ok': False, 'status': 'Chrome 扩展未连接，请检查扩展后再按 F9。'})
 
     def shutdown(self):
+        self.release_editor()
         self.forget_audio()
         self.close_mic()
         if self.candidate:

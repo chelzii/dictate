@@ -38,6 +38,10 @@ def environment_checks():
     except (OSError, subprocess.TimeoutExpired):
         gtk = False
     add('GTK3 / PyGObject', gtk, True, '请安装 python3-gi gir1.2-gtk-3.0。')
+    atspi = gtk and subprocess.run(['/usr/bin/python3', '-c',
+        "import gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi"],
+        capture_output=True).returncode == 0
+    add('AT-SPI', atspi, False, '桌面后台回填需要 at-spi2-core 和 gir1.2-atspi-2.0。')
     for command, detail in [('pw-record', '按下即录、音量条与停顿自动结束需要 PipeWire。'),
                             ('pw-cat', '按下即录需要 PipeWire 的虚拟麦克风。'),
                             ('stdbuf', '按下即录需要 coreutils 的 stdbuf。'),

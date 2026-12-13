@@ -20,6 +20,8 @@ python scripts/check.py
 
 安装 Xvfb、xclip 和系统 GTK 3 后，`scripts/check.py` 自动增加两项独立虚拟桌面测试。`python tests/integration/desktop_keys.py` 使用实际 GTK 输入框和 XTest 按键，模拟扩展交付结果，验证 F8 取消、长按 F9 和松手重试。没有桌面依赖时检查脚本会明确显示跳过。
 
+桌面绑定测试需要 `dbus-run-session` 和 `gir1.2-atspi-2.0`。检查脚本会创建独立总线和临时运行目录。微信会话保护单元测试在 `tests/unit/test_desktop.py` 中，使用模拟控件，不会访问真实会话。浏览器重载测试只在临时配置中启用开发者模式，核对标签数量、文档标识、草稿保护和模拟闲置后的复用。
+
 ### 浮窗贴边
 
 在已安装 python-xlib、系统 GTK3 和 Xvfb 的环境运行 `python tests/integration/docking.py`。测试使用独立虚拟屏幕和临时缓存，实际拖动 GTK 窗口，验证四边停靠、展开和收回、键盘焦点、重启恢复、重新拖动、错误重试与自动隐藏。无需登录或麦克风。

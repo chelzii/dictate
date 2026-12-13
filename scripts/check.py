@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 env = dict(os.environ, PYTHONPATH=str(root / 'native'))
@@ -18,6 +19,17 @@ if (shutil.which('Xvfb') and shutil.which('xclip') and Path('/usr/bin/python3').
         and subprocess.run(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk','3.0')"],
                            capture_output=True).returncode == 0):
     for script in ('desktop_keys.py', 'docking.py'):
-        subprocess.run([sys.executable, 'tests/integration/' + script], cwd=root, env=env, check=True)
+        command = [sys.executable, 'tests/integration/' + script]
+        if script == 'desktop_keys.py':
+            if not shutil.which('dbus-run-session') or subprocess.run(
+                    ['/usr/bin/python3','-c',"import gi; gi.require_version('Atspi','2.0')"],
+                    capture_output=True).returncode:
+                print('SKIP desktop focus checks (require dbus-run-session and gir1.2-atspi-2.0)')
+                continue
+            with tempfile.TemporaryDirectory() as runtime:
+                subprocess.run(['dbus-run-session', '--', *command], cwd=root, check=True,
+                               env=dict(env, XDG_RUNTIME_DIR=runtime, NO_AT_BRIDGE='0', GIO_USE_VFS='local'))
+        else:
+            subprocess.run(command, cwd=root, env=env, check=True)
 else:
     print('SKIP private X11 checks (require Xvfb, GTK 3 and xclip)')

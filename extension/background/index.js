@@ -127,7 +127,8 @@ function reportTiming(s,outcome,error){
   const entry={at:new Date().toISOString(),version:chrome.runtime.getManifest().version,sessionId:s.id,
     firstAudioMs:t.firstAudioMs,backlogMs:t.backlogMs,inputAudio:t.inputAudio,cleanupMs:span('inserted','cleaned'),
     offlineMs:t.offlineMs,pageReloads:t.reloads,webRetries:t.webRetries,offlineReplay:t.offlineReplay,
-    pageReason:t.pageReason,editorBound:!!s.targetDocumentId,editorIssue:s.editorIssue,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
+    pageReason:t.pageReason,editorBound:!!s.targetDocumentId || !!s.desktopBound,desktopBound:s.desktopBound,
+    editorIssue:s.editorIssue,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
     startupMs:span('key','recording'),openPageMs:span('opened','pageReady'),recordMs:span(s.mic?'key':'recording','stopKey'),
     ...(s.mic?{bufferedMic:true,drainMs:span('stopKey','finishClick')}:{}),
     startClickMs:span('key','startClick'),firstTextMs:span('finishClick','firstText'),
@@ -201,6 +202,7 @@ async function discard(job){
 async function finishDiscard(job,result,text,error){
   // An empty editor can still receive an old result. Only reuse a confirmed clean page.
   if(result!=='cleared')await isolateBackend(job.backendTabId);
+  else await rememberBackend(job.backendTabId,job.documentId);
   const {[DISCARD_KEY]:stored,backendTabId}=await chrome.storage.session.get([DISCARD_KEY,'backendTabId']);
   if(stored?.id===job.id)await chrome.storage.session.remove(DISCARD_KEY);
   // A page left behind by DISCARD_WAIT_MS is no longer bound; close it once it is clean.
@@ -218,10 +220,37 @@ async function keepRecovered(text,tag){
   await chrome.storage.session.set({recoveredResults:[{text,tag,at:Date.now()},...recoveredResults].slice(0,10)});
   try{nativePort?.postMessage({type:'history',text,tag});}catch{}
 }
+// Session storage is cleared on an extension reload. Keep only an idle page's
+// identifiers, never a URL, draft, recording or transcript. A tab id alone can
+// point at another document after navigation or a browser restart.
+async function rememberBackend(tabId,documentId){
+  if(!tabId || !documentId || closeRequested)return;
+  if((await chrome.storage.session.get('backendTabId')).backendTabId!==tabId)return;
+  await chrome.storage.local.set({idleBackend:{tabId,documentId,owned:ownedBackendTabs.has(tabId)}});
+}
+async function backendBinding(t){
+  const {backendTabId}=await chrome.storage.session.get('backendTabId');
+  if(backendTabId)return backendTabId;
+  const {idleBackend:saved}=await chrome.storage.local.get('idleBackend');
+  if(!saved?.documentId)return;
+  const {tabId,documentId}=saved;
+  const tab=await chrome.tabs.get(tabId).catch(()=>null);
+  if(tab && !tab.frozen && !tab.discarded && onChatGPT(tab.url)){
+    const st=await page({backendTabId:tabId,documentId},'state',(await settings()).selectors).catch(()=>null);
+    if(st?.documentId===documentId && st.start && !st.finish && !st.cancel && !st.retry && st.text?.trim()===''){
+      if(saved.owned)ownedBackendTabs.add(tabId);
+      await chrome.storage.session.set({backendTabId:tabId});
+      if(t)t.pageReason='restored';
+      return tabId;
+    }
+  }
+  await chrome.storage.local.remove('idleBackend');
+}
 async function isolateBackend(tabId){
   const {backendTabId}=await chrome.storage.session.get('backendTabId');
   if(backendTabId!==tabId)return;
-  await chrome.storage.session.remove(['backendTabId','pendingDraftCleanup']);
+  await Promise.all([chrome.storage.session.remove(['backendTabId','pendingDraftCleanup']),
+    chrome.storage.local.remove('idleBackend')]);
   await chrome.tabs.update(tabId,{autoDiscardable:true}).catch(()=>{});
 }
 // Leave a late result or a user draft available in its original tab.
@@ -260,6 +289,7 @@ async function abort(s,message){
     if(s.clickedStart && !s.backendClosed && !closeRequested){
       try{
         if(!await stopCapture(s))message+=' 尚未确认停录，请检查原听写页。';
+        else if(cancelled && s.phase==='recording')await rememberBackend(s.backendTabId,s.backendDocumentId);
       }catch{
         await isolateBackend(s.backendTabId);
         message+=' 无法确认录音已停止，请检查原听写页。';
@@ -422,6 +452,7 @@ async function waitForBackend(s,selectors,deadline){
 
 async function bindDesktopEditor(desktopTarget,id){
   const ref={id};
+  if(desktopTarget.nativeEditor)return ref; // Owned by the daemon even after switching to Chrome.
   // Native F9 doesn't grant activeTab. Keep the X11 fallback for sites without access.
   const win=await chrome.windows.getLastFocused().catch(()=>null);
   if(win?.focused){
@@ -447,7 +478,9 @@ async function start(tab,desktopTarget,keyAt){
     phase:'starting',startedAt:Date.now(),t};
   activeSession=s;
   if(desktopTarget){
-    s.sink='desktop';s.desktopTarget={window:desktopTarget.window,focus:desktopTarget.focus};s.mic=desktopTarget.mic;
+    s.sink='desktop';s.desktopTarget={window:desktopTarget.window,focus:desktopTarget.focus};
+    if(desktopTarget.nativeEditor)s.desktopTarget.nativeEditor=true;
+    s.mic=desktopTarget.mic;
     s.copyOnly=desktopTarget.copyOnly;
     Object.assign(s,await (desktopTarget.binding || bindDesktopEditor(desktopTarget,s.id)));
   }else if(tab?.id){
@@ -458,7 +491,7 @@ async function start(tab,desktopTarget,keyAt){
   const config=await settings();
   const deadline=Date.now()+NETWORK_WAIT_MS;
   await waitOnline(s,deadline);
-  const bound=(await chrome.storage.session.get('backendTabId')).backendTabId;
+  const bound=await backendBinding(t);
   const discarding=bound?await pendingDiscard(bound):null;
   if(discarding){
     // F9 right after F8: the cancelled result is usually a few seconds away. Wait for it to be
@@ -472,6 +505,11 @@ async function start(tab,desktopTarget,keyAt){
   }
   let {backendTabId}=await chrome.storage.session.get('backendTabId');
   let backend=backendTabId?await chrome.tabs.get(backendTabId).catch(()=>null):null;
+  if(backend && !onChatGPT(backend.url) && !onChatGPT(backend.pendingUrl)){
+    await isolateBackend(backendTabId);
+    backend=null;
+    t.pageReason='navigated';
+  }
   if(backend?.discarded && onChatGPT(backend.url)){
     t.pageReason='wake';
     await chrome.tabs.reload(backendTabId);
@@ -560,6 +598,8 @@ async function beginRecording(s,config){
       await pause(50);
     }
   }
+  checkCancelled();
+  await chrome.storage.local.remove('idleBackend');
   checkCancelled();
   s.clickedStart=true;
   await page(s,'click','start',config.selectors,s.backendUserEdits);
@@ -733,7 +773,10 @@ async function finish(s,keyAt,reason){
       if(inserted.cancelled){outcome='cancelled';status='听写已取消。';}
       else if(!inserted.ok)throw Error(!web && !sameTab?'未绑定原输入框，请回到目标位置按 F8。':inserted.error);
       else if(inserted.copied){outcome='copied';status='已复制到剪贴板。';}
-      else if(web){
+      else if(inserted.desktopBound){
+        s.desktopBound=true;
+        status='已填入原输入框。';
+      }else if(web){
         try{
           await target(s,'insert',s.id,transcript);
           status='已填入原网页。';
@@ -756,7 +799,8 @@ async function finish(s,keyAt,reason){
     badge(failed?'COPY':outcome==='cancelled'?'':'✓',failed?'#966000':'#176b55')]);
   await Promise.all([(async()=>{
     if(await page(s,'clear',transcript,s.backendUserEdits).catch(()=>false)){
-      await chrome.storage.session.remove('pendingDraftCleanup');
+      await Promise.all([chrome.storage.session.remove('pendingDraftCleanup'),
+        rememberBackend(s.backendTabId,s.backendDocumentId).catch(()=>{})]);
     }else{
       const remaining=await page(s,'state',selectors).catch(()=>null);
       if(remaining?.text===transcript && remaining.documentId===st.documentId && remaining.userEdits===st.userEdits){
@@ -785,9 +829,10 @@ async function createBackendTab(){
 }
 // From the panel: show the dedicated page so the user can log in, clear a draft, etc.
 async function openBackend(){
-  const {backendTabId}=await chrome.storage.session.get('backendTabId');
+  const backendTabId=await backendBinding();
   let tab=backendTabId?await chrome.tabs.get(backendTabId).catch(()=>null):null;
   if(!tab || !(onChatGPT(tab.url) || onChatGPT(tab.pendingUrl))){
+    if(busy)return {ok:false,error:'正在连接听写页。'};
     tab=await chrome.tabs.create({url:CHATGPT_URL,active:true});
     await chrome.storage.session.set({backendTabId:tab.id});
     await chrome.storage.local.set({backendInitialized:true});
@@ -893,6 +938,7 @@ async function sleepDictation(){
       await retire();
       const remaining=await session();if(remaining)await cleanup(remaining);
       await chrome.storage.session.remove('backendTabId');
+      await chrome.storage.local.remove('idleBackend');
       await badge('');
       await publishStatus('sleeping','听写已关闭，按 F9 重新打开。');
       return {ok:true};
@@ -940,7 +986,11 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
         const tab=(await chrome.tabs.query({active:true,currentWindow:true}))[0];
         if(!/^https:\/\/chatgpt\.com(?:\/|$)/.test(tab?.url || ''))throw Error('先在一个专用 ChatGPT 空白聊天页打开此面板，再点击绑定。');
         await chrome.storage.local.set({backendInitialized:true});
+        await chrome.storage.local.remove('idleBackend');
         await chrome.storage.session.set({backendTabId:tab.id,lastStatus:'已绑定。确保草稿为空，在任意常规输入框中按 F9。'});
+        const idle=await page(tab.id,'state',(await settings()).selectors).catch(()=>null);
+        if(idle?.start && !idle.finish && !idle.cancel && !idle.retry && idle.text?.trim()==='')
+          await rememberBackend(tab.id,idle.documentId);
         return {ok:true};
       }
       case 'cancel': return run('cancel');

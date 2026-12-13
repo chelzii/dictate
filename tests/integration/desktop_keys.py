@@ -2,11 +2,12 @@
 from pathlib import Path
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
 import time
-from Xlib import X
+from Xlib import X, XK
 from Xlib.ext import xtest
 from unittest.mock import Mock
 repo = Path(__file__).resolve().parents[2]
@@ -41,6 +42,11 @@ def probe(root, screen):
         d.d.sync()
         time.sleep(0.04)
         d.on_x_events()
+
+    def bound():
+        assert d.editor and select.select([d.editor.fileno()], [], [], 2)[0]
+        d.editor.read_ready()
+        assert d.editor.ready
 
     def deliver(text, target):
         d.on_bridge(dict(type='insert', target=target, text=text, sessionId=d.session_id))
@@ -98,6 +104,34 @@ def probe(root, screen):
         time.sleep(0.2)
         assert not d.pending_insert and value(1) == 'retry'
         print('PASS F8 retry rechecks focus and consumes the pending result just once')
+
+        a = focus(0)
+        event('toggle', True)
+        bound()
+        event('toggle', False)
+        d.on_status(dict(phase='recording'))
+        b = focus(1)
+        event('toggle', True)
+        event('toggle', False)
+        d.on_status(dict(phase='transcribing'))
+        deliver('异步😀ABC', a)
+        assert value(0) == 'baseline-held-F9异步😀ABC' and value(1) == 'retry'
+        assert d.focus() == b and d.send_bridge.call_args.args[0]['desktopBound']
+        d.on_status(dict(phase='done'))
+        print('PASS actual F9 binds a GTK editor while held and fills it after switching windows')
+
+        d.on_key('toggle')
+        bound()
+        d.on_status(dict(phase='transcribing'))
+        z = d.d.keysym_to_keycode(XK.string_to_keysym('z'))
+        for kind in (X.KeyPress, X.KeyRelease):
+            xtest.fake_input(d.d, kind, z)
+        d.d.sync()
+        time.sleep(.1)
+        deliver('not-in-draft', b)
+        assert d.pending_insert == 'not-in-draft' and value(1) == 'retryz'
+        assert not d.send_bridge.call_args.args[0]['ok'] and d.editor is None
+        print('PASS changes to the desktop draft prevent automatic overwrite and retain F8')
     finally:
         d.shutdown()
         for p in ps:

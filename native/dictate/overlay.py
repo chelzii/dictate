@@ -568,7 +568,9 @@ class Capsule:
             self.live_detail = ''
         self.phase = phase
         title, keys, linger = PHASES[phase]
-        self.title.set_text('已填入原网页' if phase == 'done' and status == '已填入原网页。' else title)
+        if phase == 'done' and status in ('已填入原网页。', '已填入原输入框。'):
+            title = status.rstrip('。')
+        self.title.set_text(title)
         recording = phase == 'recording'
         if entering_recording:
             self.record_started = time.monotonic() - message.get('elapsedMs', 0) / 1000

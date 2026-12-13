@@ -125,6 +125,28 @@ class PendingInsertTests(unittest.TestCase):
         daemon.on_panel({'action':'copy'})
         copy.assert_called_with('保留的转写')
 
+    def test_lost_desktop_binding_never_pastes_into_current_focus(self):
+        d = self.daemon()
+        d.push_menu = Mock()
+        d.on_bridge(dict(type='insert', target={'nativeEditor':True}, text='待恢复'))
+        d.paste.assert_not_called()
+        self.assertFalse(d.send_bridge.call_args.args[0]['ok'])
+        self.assertEqual(d.pending_insert, '待恢复')
+
+    def test_cancelled_desktop_binding_never_writes(self):
+        d = self.daemon()
+        d.push_menu = Mock()
+        d.editor = editor = Mock()
+        d.phase,d.pending = 'transcribing', None
+        d.focus = Mock(return_value={'focus':1,'window':2})
+        d.extension_ready = True
+        d.command = Mock()
+        d.on_key('cancel')
+        d.on_bridge(dict(type='insert', target={'nativeEditor':True}, text='已取消'))
+        editor.close.assert_called_once()
+        editor.insert.assert_not_called()
+        d.paste.assert_not_called()
+
     def test_web_delivery_never_pastes_on_desktop_and_keeps_recovery(self):
         d = self.daemon()
         d.push_menu = Mock()

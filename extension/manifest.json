@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "dictate — ChatGPT 后台听写",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "version_name": " ",
   "description": "在网页和桌面软件输入框中使用 F9 听写、F8 取消。",
   "minimum_chrome_version": "118",

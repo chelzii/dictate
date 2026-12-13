@@ -14,6 +14,7 @@ manifest.host_permissions.push('http://127.0.0.1/*','http://localhost/*'); // Te
 await writeFile(join(extension,'manifest.json'),JSON.stringify(manifest));
 const testHooks=`
 globalThis.__testRun=run;
+globalThis.__testBinding=backendBinding;
 globalThis.__sleep=sleepDictation;
 globalThis.deliveries=[];
 globalThis.__mockDesktop=()=>{
@@ -54,10 +55,13 @@ const server=http.createServer(async(req,res)=>{res.setHeader('Content-Type','te
 if(req.url.startsWith('/iframes'))return res.end('<!doctype html><input id=mainTarget value=主><iframe src="/frame"></iframe><iframe src="http://localhost:'+server.address().port+'/frame"></iframe>');
 res.end('<!doctype html><meta charset="utf-8"><input id="target" value="开头结尾"><textarea id="area"></textarea><div id="editable" contenteditable="true">原文</div>');});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
+// Reloading an unpacked extension requires developer mode in this disposable profile.
+await mkdir(join(profile,'Default'),{recursive:true});
+await writeFile(join(profile,'Default','Preferences'),JSON.stringify({extensions:{ui:{developer_mode:true}}}));
 const chrome=spawn('google-chrome',['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-timer-throttling','--enable-unsafe-extension-debugging','--use-fake-device-for-media-stream','--use-fake-ui-for-media-stream','--remote-debugging-port=0','--user-data-dir='+profile,'about:blank'],{stdio:['ignore','ignore','pipe']});
 let stderr='';chrome.stderr.on('data',b=>stderr+=b);
 const pause=ms=>new Promise(r=>setTimeout(r,ms));const sockets=[];
-async function connect(url){const ws=new WebSocket(url);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j;});let id=0;const pending=new Map();const listeners=new Map();ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id){const p=pending.get(m.id);if(p){pending.delete(m.id);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result);}}else for(const fn of listeners.get(m.method)||[])fn(m.params,m.sessionId);};sockets.push(ws);return {call:(method,params={},sessionId)=>new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));}),on:(name,fn)=>listeners.set(name,[...(listeners.get(name)||[]),fn])};}
+async function connect(url){const ws=new WebSocket(url);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j;});let id=0;const pending=new Map();const listeners=new Map();ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id){const p=pending.get(m.id);if(p){pending.delete(m.id);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result);}}else for(const fn of listeners.get(m.method)||[])fn(m.params,m.sessionId);};sockets.push(ws);return {close:()=>ws.close(),call:(method,params={},sessionId)=>new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));}),on:(name,fn)=>listeners.set(name,[...(listeners.get(name)||[]),fn])};}
 async function evaluate(c,expression){const r=await c.call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;}
 try{
 let port;for(let n=0;n<120;n++){try{port=(await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0];break;}catch{}if(chrome.exitCode!==null)throw Error(stderr.slice(-1000));await pause(100);}assert(port,'Chrome startup');const endpoint='http://127.0.0.1:'+port;
@@ -100,6 +104,43 @@ await foreground.cdp.call('Input.dispatchKeyEvent',{type:'rawKeyDown',key:'z',co
 await foreground.cdp.call('Input.dispatchKeyEvent',{type:'keyUp',key:'z',code:'KeyZ',windowsVirtualKeyCode:90,modifiers:2});
 assert.equal(await evaluate(foreground.cdp,'target.value'),'开头结尾','native Ctrl+Z restores pre-dictation value');
 console.log('PASS actual Ctrl+Z undoes input insertion');
+
+// Actually reload the unpacked extension. session is gone, the clean document is still open.
+const oldWorker=(await browser.call('Target.getTargets')).targetInfos.find(t=>t.type==='service_worker' && t.url.includes(extensionId));
+const reloader=await tab('chrome-extension://'+extensionId+'/popup/popup.html');
+await pause(220);
+worker.close();
+await evaluate(reloader.cdp,'setTimeout(()=>chrome.runtime.reload(),50);true');
+await pause(650);
+await tab('chrome-extension://'+extensionId+'/popup/popup.html');
+await pause(200);
+let replacement;
+for(let n=0;n<60;n++){
+  const info=(await browser.call('Target.getTargets')).targetInfos.find(t=>t.type==='service_worker' && t.url.includes(extensionId) && t.targetId!==oldWorker.targetId);
+  if(info){
+    const c=await connect('ws://127.0.0.1:'+port+'/devtools/page/'+info.targetId);
+    if(await evaluate(c,'!!globalThis.__testRun')){replacement=c;break;}
+  }
+  await pause(100);
+}
+assert(replacement,'worker relaunched');
+worker=replacement;
+assert.equal((await state()).backendTabId,undefined);
+await evaluate(foreground.cdp,'target.focus()');
+assert((await invoke('toggle')).ok);
+assert.equal((await state()).backendTabId,backendId);
+assert.equal((await state()).dictationSession.t.pageReason,'restored');
+assert.equal(await evaluate(worker,'chrome.tabs.query({url:"https://chatgpt.com/*"}).then(t=>t.length)'),1);
+await invoke('cancel');
+console.log('PASS extension reload restores the exact idle document without creating a duplicate');
+
+await evaluate(worker,'globalThis.originalClock=Date.now;Date.now=()=>originalClock()+6*60*60*1000');
+assert((await invoke('toggle')).ok);
+assert.equal((await state()).dictationSession.t.pageReason,'reuse');
+assert.equal((await state()).backendTabId,backendId);
+await invoke('cancel');
+await evaluate(worker,'Date.now=originalClock');
+console.log('PASS six simulated hours of idle time do not invalidate the ready backend');
 
 await evaluate(foreground.cdp,"target.focus();target.setSelectionRange(0,0)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));await evaluate(foreground.cdp,"target.value='用户修改的新文字'");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal(await evaluate(foreground.cdp,'target.value'),'用户修改的新文字');assert.equal((await state()).lastResult,'今天的工作已经完成。');assert.match((await state()).lastStatus,/焦点|内容已改变/);console.log('PASS changed input preserved, transcript available for copying');
 await foreground.cdp.call('Page.bringToFront');await evaluate(foreground.cdp,"area.focus();area.setSelectionRange(0,0)");assert.equal((await invoke('toggle')).ok,true,JSON.stringify(await state()));assert.equal((await invoke('cancel')).ok,true);assert.equal(await evaluate(backend.cdp,'stream.getAudioTracks()[0].readyState'),'ended');assert.equal(await evaluate(foreground.cdp,'area.value'),'');console.log('PASS cancel stops recording and does not insert');
@@ -677,6 +718,22 @@ await back('persistentRetry.remove()');
 console.log('PASS retry budget stops at three attempts and preserves an unresolved result');
 
 await resetBackend();
+assert((await desktop()).ok);
+await invoke('cancel');
+const cleanMark=await work("chrome.storage.local.get('idleBackend').then(r=>r.idleBackend)");
+assert(cleanMark?.documentId);
+await work("chrome.storage.session.remove('backendTabId')");
+await back("ed.textContent='个人草稿'");
+assert.equal(await work('__testBinding()'),undefined);
+assert.equal(await backendText(),'个人草稿');
+await work(`chrome.storage.local.set({idleBackend:${JSON.stringify(cleanMark)}})`);
+await backend.cdp.call('Page.navigate',{url:'https://chatgpt.com/'});
+await pause(350);
+assert.equal(await work('__testBinding()'),undefined);
+assert.equal((await state()).backendTabId,undefined);
+console.log('PASS stale idle reference never reclaims a draft or a different document at the same URL');
+
+await work(`chrome.storage.session.set({backendTabId:${backendId}})`);
 failedLoads=2;
 await backend.cdp.call('Page.navigate',{url:'https://chatgpt.com/'});
 await pause(300);

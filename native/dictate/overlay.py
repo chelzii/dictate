@@ -303,6 +303,7 @@ class Capsule:
         check('空闲时自动隐藏', 'autoHide')
         check('提示音', 'sounds')
         check('按下即录（系统默认麦克风）', 'instantMic', True)
+        check('只复制，不自动粘贴', 'copyOnly')
         check('停顿 3 秒自动结束', 'autoStopOnPause')
         self.menu.append(Gtk.SeparatorMenuItem())
         item('关闭听写', self.close_dictation)
@@ -490,6 +491,9 @@ class Capsule:
             if elapsed >= 1:
                 self.timer.set_text(f'{elapsed // 60:02d}:{elapsed % 60:02d}')
                 self.timer.show()
+            if elapsed >= 12 and self.base_detail == '正在等待网页返回文字…':
+                self.base_detail = '网页还在处理，按 F8 可取消等待'
+                self.set_detail()
             if elapsed >= 5 and not self.live_detail and not self.base_detail:
                 self.base_detail = '正在等待网页返回文字…'
                 self.set_detail()

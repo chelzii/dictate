@@ -374,9 +374,80 @@ assert(await back('navigator.mediaDevices.getUserMedia===originalCapture'));
 console.log('PASS exact audio input, one-shot selection, stale stop and no unintended fallback');
 
 await resetBackend();
-await back("ed.textContent='关闭后保留'");
+await back("finish.onclick=()=>{stop();ed.textContent='第一段'}");
+assert((await desktop()).ok);
+assert((await desktop()).ok);
+await back("finish.onclick=()=>{stop();ed.textContent='第一段补全';setTimeout(()=>ed.textContent='第二段',700)}");
+assert((await desktop()).ok);
+assert((await desktop()).ok);
+assert.equal(await work('deliveries.at(-1).text'),'第二段');
+console.log('PASS a late extension of the previous result is not inserted as the next one');
+
+// Stop while device discovery is awaiting Chrome. The stale callback cannot install a route.
+await resetBackend();
+await back(`(async()=>{
+  const m=navigator.mediaDevices, devices=await m.enumerateDevices();
+  window.originalList=m.enumerateDevices;
+  m.enumerateDevices=async()=>{await new Promise(resolve=>window.finishList=resolve);return devices;};
+})()`);
+const waitingForList=startMic(testDevice.label);
+for(let i=0;i<100 && !await back('!!window.finishList');i++)await pause(10);
+assert(await back('!!window.finishList'));
+await invoke('cancel');
+assert.equal((await waitingForList).ok,false);
+await back('navigator.mediaDevices.enumerateDevices=originalList;finishList()');
+await pause(80);
+assert(await back('navigator.mediaDevices.getUserMedia===originalCapture && !navigator.mediaDevices.__dictateMic'));
+console.log('PASS cancellation invalidates delayed device enumeration');
+
+// Hold the previous clear open after delivery. F9 must accept one local start, or let F8 cancel it.
+async function duringClear(cancelQueued){
+  await resetBackend();
+  assert((await desktop()).ok);
+  const inject=body=>work(`chrome.scripting.executeScript({target:{tabId:${backendId}},func:()=>{${body}}})`);
+  await inject(`const api=globalThis.__backgroundDictationPage, prev=api.clear;
+    api.clear=async(...args)=>{api.clear=prev;await new Promise(r=>globalThis.resumeClear=r);return prev(...args)}`);
+  const completing=desktop();
+  let waiting;
+  for(let i=0;i<150 && !waiting;i++){
+    waiting=(await inject("return !!globalThis.resumeClear"))[0]?.result;
+    if(!waiting)await pause(10);
+  }
+  assert(waiting);
+  const begin=work("__testRun('toggle',null,{window:1,focus:1,sessionId:'queued'})");
+  await pause(50);
+  assert.equal((await desktop()).ok,false);
+  if(cancelQueued)await invoke('cancel');
+  await inject("resumeClear();delete globalThis.resumeClear");
+  assert((await completing).ok);
+  assert.equal((await begin).ok,!cancelQueued);
+  assert.equal((await state()).dictationSession?.id,cancelQueued?undefined:'queued');
+  if(!cancelQueued){
+    assert.equal((await work("__testRun('cancel',null,{sessionId:'old'})")).ok,false);
+    assert.equal((await state()).dictationSession.phase,'recording');
+    await invoke('cancel');
+  }
+}
+await duringClear(false);await duringClear(true);
+console.log('PASS one next start during cleanup, cancellation, stale session rejection');
+
+await resetBackend();
+assert((await desktop()).ok);
+await browser.call('Target.closeTarget',{targetId:backend.id});
+for(let i=0;i<80 && !/听写页已关闭/.test((await state()).lastStatus);i++)await pause(20);
+assert.equal((await state()).dictationSession,undefined);
+assert.equal((await state()).backendTabId,undefined);
+assert.match((await state()).lastStatus,/听写页已关闭/);
+console.log('PASS closing the backend ends the recording and reports the real cause');
+
+// Use a new, already bound page for the sleep/draft check.
+assert((await desktop()).ok);
+const freshTab=(await state()).backendTabId;
+await invoke('cancel');
+const fresh=body=>work(`chrome.scripting.executeScript({target:{tabId:${freshTab}},func:()=>{const ed=document.querySelector('[data-composer-markdown]');${body}}}).then(r=>r[0].result)`);
+await fresh("ed.textContent='关闭后保留'");
 assert((await work('__sleep()')).ok);
-assert.equal(await backendText(),'关闭后保留');
+assert.equal(await fresh('return ed.textContent'),'关闭后保留');
 assert.equal((await state()).backendTabId,undefined);
 console.log('PASS sleeping preserves a draft and releases the binding');
 

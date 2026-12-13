@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from dictate.protocol import Lines
+from dictate.panel import Panel
 from dictate.hotkeys import same_target
 from dictate.daemon import Daemon
 from dictate.audio import BufferedMic, Meter
@@ -29,6 +30,28 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(Lines().feed(b'not-json\n{"ok":true}\n'), [{'ok': True}])
 
 
+class PanelTests(unittest.TestCase):
+    def test_stalled_pipe_keeps_current_status_and_latest_level_only(self):
+        panel = Panel()
+        panel.proc = Mock()
+        panel.proc.poll.return_value = None
+        with patch('dictate.panel.os.write', side_effect=BlockingIOError):
+            panel.send({'phase':'starting'})
+            panel.send({'phase':'recording'})
+            for value in range(500):
+                panel.send({'type':'level', 'value':value})
+        self.assertEqual(len(panel.pending), 2)
+        chunks = []
+        def partial(fd, data):
+            chunks.append(data[:7])
+            return len(chunks[-1])
+        with patch('dictate.panel.os.write', side_effect=partial):
+            while panel.writer() is not None:
+                panel.flush()
+        self.assertEqual(Lines().feed(b''.join(chunks)),
+                         [{'phase':'recording'}, {'type':'level', 'value':499}])
+
+
 class FocusTests(unittest.TestCase):
     def test_different_window_and_different_child_are_rejected(self):
         self.assertFalse(same_target({'window': 2, 'focus': 4}, {'window': 1, 'focus': 4}))
@@ -44,6 +67,8 @@ class PendingInsertTests(unittest.TestCase):
         daemon = Daemon.__new__(Daemon)
         daemon.pending_insert = '保留的转写'
         daemon.phase = 'error'
+        daemon.settings = {'sleeping': False}
+        daemon.closing = False
         daemon.history = collections.deque([{'text': '保留的转写', 'at': '12:00'}])
         daemon.paste = Mock()
         daemon.record = Mock()
@@ -99,6 +124,42 @@ class PendingInsertTests(unittest.TestCase):
         copy.assert_called_once_with('目标')
         daemon.on_panel({'action':'copy'})
         copy.assert_called_with('保留的转写')
+
+    def test_stale_session_cannot_insert_or_replace_current_state(self):
+        d = self.daemon()
+        d.session_id = 'current'
+        d.push_menu = Mock()
+        d.phase = 'recording'
+        d.on_bridge({'type':'status', 'phase':'error', 'sessionId':'old'})
+        d.on_bridge({'type':'insert', 'text':'old', 'sessionId':'old'})
+        self.assertEqual(d.phase, 'recording')
+        self.assertEqual(d.pending_insert, '保留的转写')
+        d.paste.assert_not_called()
+        self.assertTrue(d.send_bridge.call_args.args[0]['cancelled'])
+
+    @patch('dictate.daemon.set_clipboard')
+    def test_copy_only_never_sends_keys(self, copy):
+        d = self.daemon()
+        d.settings['copyOnly'] = True
+        d.push_menu = Mock()
+        d.on_bridge({'type':'insert', 'text':'copy me', 'target':None})
+        copy.assert_called_once_with('copy me')
+        d.paste.assert_not_called()
+        self.assertTrue(d.send_bridge.call_args.args[0]['copied'])
+        self.assertIsNone(d.restore)
+        self.assertIsNone(d.pending_insert)
+
+    def test_held_key_timeout_retains_text_for_manual_retry(self):
+        d = self.daemon()
+        d.panel = d.push_menu = Mock()
+        d.f9_held = True
+        d.on_bridge({'type':'insert', 'text':'late'})
+        d.send_bridge.assert_not_called()
+        with patch('dictate.daemon.time.monotonic', return_value=d.deferred[0]+1):
+            d.flush_insert()
+        d.paste.assert_not_called()
+        self.assertEqual(d.pending_insert, 'late')
+        self.assertFalse(d.send_bridge.call_args.args[0]['ok'])
 
     def test_f8_retries_pending_result_instead_of_sending_cancel(self):
         daemon = self.daemon()
@@ -199,6 +260,21 @@ class DesktopRegressionTests(unittest.TestCase):
         d.command.assert_called_with('toggle', keyAt=123250, finishMic=mic.name, reason=None)
         d.close_mic()
         mic.close.assert_called_once()
+
+    def test_connection_probe_does_not_replace_bridge(self):
+        d = self.d
+        d.bridge = original = Mock()
+        d.live = mic = Mock()
+        server = Mock()
+        conn = Mock()
+        server.accept.return_value = (conn, None)
+        conn.recv.return_value = b''
+        d.accept_bridge(server)
+        d.read_candidate()
+        self.assertIs(d.bridge, original)
+        original.close.assert_not_called()
+        mic.close.assert_not_called()
+        conn.close.assert_called_once()
 
     def test_cancel_discards_queued_audio_and_command(self):
         d = self.d

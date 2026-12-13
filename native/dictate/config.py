@@ -19,7 +19,7 @@ CHROME_COMMAND = json.loads(os.environ.get('DICTATION_CHROME_COMMAND',
 CHROME_PROFILE = os.environ.get('DICTATION_CHROME_PROFILE')
 
 DEFAULT_SETTINGS = {'autoHide': False, 'sounds': False, 'autoStopOnPause': False, 'sleeping': False,
-                    'instantMic': True}
+                    'instantMic': True, 'copyOnly': False}
 SOUNDS = {'start': 'message-new-instant', 'done': 'complete', 'warning': 'dialog-warning', 'error': 'dialog-error'}
 ACTIVE_PHASES = {'starting', 'recording', 'transcribing', 'cancelling'}
 MAX_TEXT = 512 * 1024

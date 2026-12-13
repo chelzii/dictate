@@ -8,6 +8,7 @@ pressed and no extension is connected, the daemon starts Chrome in the backgroun
 replays the key once the extension connects.
 """
 import collections
+import fcntl
 import hashlib
 import json
 import os
@@ -72,6 +73,13 @@ class Daemon:
     live = None
     supports_mic = False
     mic_failure = None
+    session_id = None
+    cancelled = False
+    deferred = None
+    f8_held = False
+    retry_on_release = None
+    f9_held = False
+    candidate = None
 
     def __init__(self):
         CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -125,13 +133,10 @@ class Daemon:
         self.panel.send({'phase': phase, 'status': status, **{k: v for k, v in extra.items() if v is not None}})
 
     def push_menu(self):
-        message = {'type': 'menu', 'history': list(self.history), 'settings': self.settings}
-        line = (json.dumps(message, ensure_ascii=False) + '\n').encode()
-        try:
-            self.panel.proc.stdin.write(line)
-            self.panel.proc.stdin.flush()
-        except (OSError, AttributeError):
-            pass
+        if self.panel.alive():
+            # The menu only displays the first 22 characters. Copy still uses the full text by id.
+            items = [{**item, 'text': ' '.join(item['text'].split())[:23]} for item in self.history]
+            self.panel.send({'type': 'menu', 'history': items, 'settings': self.settings})
 
     def remember(self, text, tag=None):
         # A late cancelled result can shift the menu while it is open.
@@ -157,6 +162,8 @@ class Daemon:
         self.settings['sleeping'] = value
         self.save_settings()
         if value:
+            self.deferred = self.retry_on_release = None
+            self.f8_held = False
             self.close_mic()
             self.pending = None
             self.phase = 'sleeping'
@@ -196,9 +203,18 @@ class Daemon:
             if event.type not in (X.KeyPress, X.KeyRelease) or event.detail not in self.codes:
                 continue
             if event.detail == self.cancel_code:
-                # Retry uses Ctrl+V and must wait for the passive F8 grab to end.
-                if event.type == X.KeyRelease and not self.key_down(event.detail):
-                    self.on_key('cancel')
+                # Decide the intent on press. Only a pre-existing retry waits for release.
+                if event.type == X.KeyPress and not self.f8_held:
+                    self.f8_held = True
+                    if self.pending_insert and self.phase not in ACTIVE_PHASES and not self.live:
+                        self.retry_on_release = (self.pending_insert, self.focus())
+                    else:
+                        self.on_key('cancel')
+                elif event.type == X.KeyRelease and not self.key_down(event.detail):
+                    self.f8_held = False
+                    retry, self.retry_on_release = self.retry_on_release, None
+                    if retry and self.pending_insert is retry[0] and self.phase not in ACTIVE_PHASES:
+                        self.retry_pending_insert(retry[1])
                 continue
             # X11 auto-repeat synthesizes a release and press with the same timestamp.
             if event.type == X.KeyRelease:
@@ -208,10 +224,11 @@ class Daemon:
             if not self.f9_held and event.time != self.f9_released:
                 self.on_key('toggle')
             self.f9_held = True
+        self.flush_insert()
 
     def on_key(self, action, key_at=None):
         key_at = key_at or time.time()
-        start = action == 'toggle' and self.phase not in ACTIVE_PHASES and not self.live
+        start = action == 'toggle' and not self.live and (self.phase not in ACTIVE_PHASES or self.cancelled)
         if start and not self.closing and self.settings.get('instantMic') and (not self.extension_ready or self.supports_mic):
             try:
                 self.live = BufferedMic.open(key_at)
@@ -226,13 +243,19 @@ class Daemon:
                 return
             self.set_sleep(False)
         if action == 'cancel':
+            if self.live or self.phase in ACTIVE_PHASES or self.deferred:
+                self.cancelled = True
             self.close_mic()
+            self.flush_insert()
         elif self.live and not start:
             self.finish_mic(key_at)
             return
+        elif not start and self.phase != 'recording':
+            return
         if action == 'cancel' and self.pending:
             self.pending = None
-            self.record(pending=None)
+            self.phase = 'cancelled'
+            self.record(pending=None, phase=self.phase, status='已取消启动。')
             self.show('cancelled', '已取消启动。')
             return
         if action == 'cancel' and self.pending_insert is not None and self.phase not in ACTIVE_PHASES:
@@ -240,9 +263,13 @@ class Daemon:
             return
         fields = {'target': target, 'keyAt': int(key_at * 1000)}
         if start:
+            self.session_id = self.live.name if self.live else os.urandom(12).hex()
+            self.cancelled = False
+            self.phase = 'starting'
             self.pending_insert = None
             self.mic_failure = None
-            self.record(firstAudioMs=None, bufferedMic=bool(self.live), pendingInsert=False)
+            self.record(firstAudioMs=None, bufferedMic=bool(self.live), pendingInsert=False, phase=self.phase,
+                        status='正在打开本机麦克风…' if self.live else '请等网页录音提示再讲话。')
             if self.live:
                 fields['mic'] = self.live.name
                 self.show('starting', detail='正在打开本机麦克风…')
@@ -251,7 +278,7 @@ class Daemon:
                 self.connect_chrome({'action': 'toggle', **fields})
             return
         if start and not self.live:
-            self.show('starting', '正在准备后台 ChatGPT 听写页。')
+            self.show('starting', detail='使用网页麦克风，请等录音提示再讲话。')
         elif action == 'toggle' and self.phase == 'recording':
             self.show('transcribing', 'F8 可以取消等待。')
         self.command(action, **fields)
@@ -259,6 +286,10 @@ class Daemon:
     def command(self, action, **fields):
         debug('command', action, fields.get('keyAt'))
         self.serial += 1
+        if fields.get('finishMic'):
+            fields.update(firstAudioMs=self.live.first_ms, backlogMs=self.backlog_ms)
+        if action in ('toggle', 'cancel') and self.session_id:
+            fields['sessionId'] = self.session_id
         self.send_bridge({'type': 'desktop-command', 'action': action, 'requestId': str(self.serial), **fields})
 
     def paste(self, text, target):
@@ -295,7 +326,12 @@ class Daemon:
         if text is None:
             return False
         try:
-            self.paste(text, target)
+            copied = self.settings.get('copyOnly', False)
+            if copied:
+                set_clipboard(text)
+                self.restore = None
+            else:
+                self.paste(text, target)
         except Exception as error:
             message = str(error)
             self.phase = 'error'
@@ -304,11 +340,12 @@ class Daemon:
             self.send_bridge({'type': 'retry-insert-result', 'ok': False, 'error': message})
             return True
         self.pending_insert = None
-        self.phase = 'done'
-        status = '文字已重新插入当前输入框。'
-        self.record(phase='done', status=status, pendingInsert=False)
-        self.show('done', status)
-        self.send_bridge({'type': 'retry-insert-result', 'ok': True, 'status': status})
+        self.phase = 'copied' if copied else 'done'
+        status = '已复制到剪贴板。' if copied else '文字已重新插入当前输入框。'
+        self.record(phase=self.phase, status=status, pendingInsert=False)
+        self.show(self.phase, status)
+        self.send_bridge({'type': 'retry-insert-result', 'ok': True, 'status': status,
+                          **({'copied': True} if copied else {})})
         return True
 
     def restore_clipboard(self):
@@ -334,7 +371,7 @@ class Daemon:
                                  stderr=subprocess.DEVNULL, start_new_session=True)
             except OSError as e:
                 self.close_mic()
-                self.show('error', f'无法启动 Chrome：{e}')
+                self.on_status({'phase': 'error', 'ok': False, 'status': f'无法启动 Chrome：{e}'})
                 return
         self.pending = {**command, 'deadline': time.monotonic() + timeout, 'launchedAt': time.time()}
         self.record(pending=command['action'])
@@ -353,15 +390,38 @@ class Daemon:
         self.command(action, **pending)
 
     def accept_bridge(self, server):
-        conn, _ = server.accept()
-        conn.setblocking(False)
+        # A connection probe or an unfinished handshake must not evict the active host.
+        if self.candidate:
+            self.candidate.close()
+        self.candidate, _ = server.accept()
+        self.candidate.setblocking(False)
+        self.candidate_lines = Lines()
+
+    def read_candidate(self):
+        try:
+            chunk = self.candidate.recv(65536)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b''
+        messages = self.candidate_lines.feed(chunk)
+        if chunk and not messages and len(self.candidate_lines.buffer) < 65536:
+            return
+        conn, self.candidate = self.candidate, None
+        if not messages or messages[0].get('type') != 'mode':
+            conn.close()
+            return
         if self.bridge:
-            self.bridge.close()
-        self.bridge, self.bridge_lines, self.extension_ready = conn, Lines(), False
+            self.drop_bridge()
+        self.bridge, self.bridge_lines = conn, self.candidate_lines
         self.record(connected=True)
         self.send_bridge({'type': 'hello'})
+        for message in messages:
+            if self.bridge is conn:
+                self.on_bridge(message)
 
     def drop_bridge(self):
+        self.deferred = None
         self.close_mic()
         if self.bridge:
             self.bridge.close()
@@ -387,6 +447,8 @@ class Daemon:
     def on_bridge(self, message):
         kind = message.get('type')
         debug('from-extension', kind, message.get('phase', ''), message.get('action', ''))
+        if kind in ('status', 'progress', 'command-result') and self.is_stale(message):
+            return
         if kind == 'mode':
             self.extension_ready = True
             self.supports_mic = bool(message.get('bufferedMic'))
@@ -408,6 +470,8 @@ class Daemon:
             else:
                 self.set_sleep(bool(message.get('sleeping')))
                 if not self.sleeping and message.get('phase') in ('recording', 'transcribing'):
+                    self.session_id = message.get('sessionId')
+                    self.cancelled = False
                     self.on_status(message)
                 elif not self.sleeping and self.pending_insert is not None:
                     self.show('error', '文字未粘贴，请点击目标输入框后按 F8。', retryInsert=True, fix='copy')
@@ -420,26 +484,20 @@ class Daemon:
             self.record(phase='error', status=message.get('error'))
             self.show('error', message.get('error', '关闭未完成，请重试。'))
         elif kind == 'command-result' and message.get('action') == 'toggle' and not message.get('ok'):
-            if self.live and message.get('mic') == self.live.name:
-                self.close_mic()
-                self.show('error', message.get('error', '网页未接入本次录音。'))
+            if (self.live and message.get('mic') == self.live.name) or self.phase == 'starting':
+                self.on_status({'phase': 'error', 'ok': False, 'status': message.get('error') or '网页未接入本次录音。'})
         elif kind == 'status':
             self.on_status(message)
         elif kind == 'progress' and self.phase == 'transcribing':
             self.panel.send({'type': 'detail', 'text': message.get('detail', '')})
         elif kind == 'insert':
-            text, target = message.get('text'), message.get('target')
-            if isinstance(text, str) and text:
-                self.remember(text)
-            try:
-                self.paste(text, target)
-                self.pending_insert = None
-                answer = {'ok': True}
-            except Exception as e:
-                if isinstance(text, str) and text:
-                    self.pending_insert = text
-                answer = {'ok': False, 'error': str(e)}
-            self.send_bridge({'type': 'insert-result', 'requestId': message.get('requestId'), **answer})
+            if self.cancelled or self.is_stale(message):
+                self.complete_insert(message, cancelled=True)
+            elif self.f9_held or self.f8_held:
+                self.deferred = (time.monotonic() + 2, message)
+                self.panel.send({'type': 'detail', 'text': '松开快捷键后粘贴…'})
+            else:
+                self.complete_insert(message)
         elif kind == 'history':
             # A cancelled transcript (or text cleared from the backend page): never pasted,
             # but kept in 最近转写 so it can still be copied.
@@ -449,8 +507,56 @@ class Daemon:
         elif kind == 'timing' and isinstance(message.get('entry'), dict):
             self.log_timing(message['entry'])
 
+    def is_stale(self, message):
+        return bool(message.get('sessionId') and message['sessionId'] != self.session_id)
+
+    def flush_insert(self):
+        if not self.deferred:
+            return
+        deadline, message = self.deferred
+        cancelled = self.cancelled or self.is_stale(message) or self.closing or self.sleeping
+        held = self.f9_held or self.f8_held
+        if held and not cancelled and time.monotonic() < deadline:
+            return
+        self.deferred = None
+        self.complete_insert(message, cancelled=cancelled, held=held)
+
+    def complete_insert(self, message, *, cancelled=False, held=False):
+        text = message.get('text')
+        valid = isinstance(text, str) and text and len(text.encode()) <= MAX_TEXT
+        if cancelled:
+            answer = {'ok': False, 'cancelled': True, 'error': '听写已取消。'}
+        else:
+            try:
+                if not valid:
+                    raise ValueError('转写文字为空或过长。')
+                if self.closing or self.sleeping:
+                    raise ValueError('听写已关闭，本次转写不会插入。')
+                copied = self.settings.get('copyOnly', False)
+                if held and not copied:
+                    raise ValueError('快捷键仍按住，松开后按 F8 重新插入。')
+                if copied:
+                    set_clipboard(text)
+                    self.restore = None
+                else:
+                    self.paste(text, message.get('target'))
+                self.pending_insert = None
+                answer = {'ok': True, 'copied': copied}
+            except Exception as e:
+                if valid:
+                    self.pending_insert = text
+                answer = {'ok': False, 'error': str(e)}
+        self.send_bridge({'type': 'insert-result', 'requestId': message.get('requestId'), **answer})
+        if valid:
+            self.remember(text, 'cancelled' if cancelled else None)
+
     def on_status(self, message):
         phase = message.get('phase', 'idle')
+        if phase == 'starting' and not message.get('sessionId') and not self.live:
+            self.session_id = None
+            self.cancelled = False
+        if self.cancelled and phase in ('starting', 'recording', 'transcribing'):
+            return
         if self.mic_failure and phase in ('cancelled', 'error'):
             phase = 'error'
             message = {'phase':phase, 'status':self.mic_failure, 'ok':False}
@@ -471,7 +577,12 @@ class Daemon:
                 self.live.play()
                 message['elapsedMs'] = int((time.monotonic() - self.live.started)*1000)
         previous, self.phase = self.phase, phase
-        self.record(phase=phase, status=message.get('status'), lastCommandOk=message.get('ok'),
+        status = message.get('status')
+        if self.live and self.live.stop_at is not None:
+            status = '已停录，正在送完已录声音…'
+        elif self.live and self.live.first_ms is not None and phase == 'starting':
+            status = '正在本机录音，正在连接听写页…'
+        self.record(phase=phase, status=status, lastCommandOk=message.get('ok'),
                     pendingInsert=self.pending_insert is not None)
         if phase == 'recording' and previous != 'recording':
             if self.live and self.recording:
@@ -484,7 +595,7 @@ class Daemon:
                     self.sound('start')
         elif phase != 'recording' and previous == 'recording':
             self.stop_recording()
-        if phase == 'done':
+        if phase in ('done', 'copied'):
             self.sound('done')
         elif phase == 'error':
             self.sound('error')
@@ -501,17 +612,19 @@ class Daemon:
         else:
             if self.live and phase == 'recording':
                 extra['detail'] = ''
+            elif phase == 'starting' and not self.live:
+                extra['detail'] = '使用网页麦克风，请等录音提示再讲话。'
             self.show(phase, message.get('status', ''), **extra)
 
     def log_timing(self, entry):
-        # Per-dictation latency breakdown from the extension; keep the newest 500 entries.
-        if entry.get('bufferedMic'):
+        # Rotate by file size instead of re-reading the entire log after each sentence.
+        if entry.get('bufferedMic') and not self.is_stale(entry):
             entry['firstAudioMs'] = self.status.get('firstAudioMs')
         try:
             with self.timings.open('a') as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + '\n')
-            lines = self.timings.read_text().splitlines()
-            if len(lines) > 1000:
+            if self.timings.stat().st_size > 1024 * 1024:
+                lines = self.timings.read_text().splitlines()
                 self.timings.write_text('\n'.join(lines[-500:]) + '\n')
         except OSError:
             pass
@@ -526,6 +639,8 @@ class Daemon:
     def finish_mic(self, key_at, reason=None):
         if self.live.stop_at is None:
             self.live.finish(key_at, reason)
+            self.record(status='已停录，正在送完已录声音…')
+            self.backlog_ms = round(len(self.live.data) * 1000 / BufferedMic.BYTES_PER_SECOND)
             self.show('transcribing', detail='已停录，正在送完已录声音…')
 
     def pump_mic(self, readable, writable):
@@ -537,7 +652,7 @@ class Daemon:
                 first = mic.first_ms is None
                 level = mic.read()
                 if first:
-                    self.record(firstAudioMs=mic.first_ms)
+                    self.record(firstAudioMs=mic.first_ms, status='正在录音，按 F9 结束，F8 取消。')
                     if not self.recording:
                         self.start_recording(480000)
                         self.recording['start'] = mic.started
@@ -554,7 +669,7 @@ class Daemon:
             message = f'本机收音中断：{error}。可在右键菜单关闭“按下即录”。'
             if self.extension_ready:
                 self.mic_failure = message
-                self.command('cancel')
+                self.command('cancel', failure=message)
             else:
                 self.on_status({'phase':'error', 'status':message, 'ok':False})
             return
@@ -581,7 +696,9 @@ class Daemon:
         if rec['lastSample'] is not None and now - rec['lastSample'] > 1:
             rec['lastVoice'] = None
         rec['lastSample'] = now
-        self.panel.send({'type': 'level', 'value': round(level, 3)})
+        if now >= rec.get('nextLevel', 0):
+            self.panel.send({'type': 'level', 'value': round(level, 3)})
+            rec['nextLevel'] = now + .06
         if level >= VOICE_LEVEL:
             rec['voice'], rec['lastVoice'] = True, now
             if rec['silentWarned']:
@@ -661,6 +778,8 @@ class Daemon:
     # ---- main loop -------------------------------------------------------------------------------
     def timeout(self):
         deadlines = [self.restore[0]] if self.restore else []
+        if self.deferred:
+            deadlines.append(self.deferred[0])
         if self.pending:
             deadlines.append(self.pending['deadline'])
         if self.recording or self.live:
@@ -699,12 +818,22 @@ class Daemon:
             writer = self.live.writer() if self.live else None
             if self.live and self.live.fileno() is not None:
                 sources[self.live.fileno()] = 'capture'
-            ready, writable, _ = select.select(list(sources), [writer] if writer is not None else [], [], self.timeout())
+            if self.candidate:
+                sources[self.candidate.fileno()] = 'candidate'
+            panel_writer = self.panel.writer()
+            writers = [fd for fd in (writer, panel_writer) if fd is not None]
+            ready, writable, _ = select.select(list(sources), writers, [], self.timeout())
+            if x_fd in ready:
+                self.on_x_events()
             self.pump_mic(ready, writable)
+            if panel_writer in writable:
+                self.panel.flush()
             for fd in ready:
                 kind = sources[fd]
                 if kind == 'server':
                     self.accept_bridge(server)
+                elif kind == 'candidate' and self.candidate and self.candidate.fileno() == fd:
+                    self.read_candidate()
                 elif kind == 'bridge' and self.bridge and self.bridge.fileno() == fd:
                     try:
                         chunk = self.bridge.recv(65536)
@@ -730,10 +859,12 @@ class Daemon:
                 self.pending = None
                 self.close_mic()
                 self.record(pending=None)
-                self.show('error', 'Chrome 扩展没有连接上。请确认扩展已启用，然后再按 F9。')
+                self.on_status({'phase': 'error', 'ok': False, 'status': 'Chrome 扩展未连接，请检查扩展后再按 F9。'})
 
     def shutdown(self):
         self.close_mic()
+        if self.candidate:
+            self.candidate.close()
         for code in self.codes:
             for mask in LOCK_MASKS:
                 self.root.ungrab_key(code, mask)
@@ -745,14 +876,7 @@ class Daemon:
 
 
 def listen():
-    """Bind the daemon socket, or return None if another daemon already serves it."""
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        probe.connect(str(SOCKET_PATH))
-        probe.close()
-        return None
-    except OSError:
-        probe.close()
+    # main holds the instance lock while clearing a stale socket and serving clients.
     SOCKET_PATH.unlink(missing_ok=True)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     old = os.umask(0o177)
@@ -766,10 +890,17 @@ def listen():
 
 
 def main():
+    with SOCKET_PATH.with_suffix('.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print('chatgpt-dictation daemon already running', file=sys.stderr)
+            return
+        serve()
+
+
+def serve():
     server = listen()
-    if server is None:
-        print('chatgpt-dictation daemon already running', file=sys.stderr)
-        return
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     daemon = Daemon()
     (CACHE / 'daemon.pid').write_text(str(os.getpid()))

@@ -1,38 +1,66 @@
-"""Own and supervise the non-focusing GTK panel process."""
+"""Own the non-focusing GTK panel. A stalled display must never stall capture."""
 import json
 import os
 import subprocess
 from .config import CACHE
 from .protocol import Lines
 
-class Panel:
-    """The GTK status panel (overlay.py), a child process fed JSON lines."""
 
+class Panel:
     def __init__(self):
         self.proc = None
         self.lines = Lines()
+        self.pending = {}
+        self.partial = b''
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
 
     def send(self, message):
-        line = (json.dumps(message, ensure_ascii=False) + '\n').encode()
-        # Respawn once if the panel exited.
-        for _ in range(2):
-            if not self.alive():
-                self.close()
+        if not self.alive():
+            self.close()
+            with (CACHE / 'hud-errors.log').open('a') as log:
                 self.proc = subprocess.Popen(
-                    ['/usr/bin/python3', '-m', 'dictate.overlay'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=(CACHE / 'hud-errors.log').open('a'))
-                self.lines = Lines()
-                self.on_spawn()
+                    ['/usr/bin/python3', '-m', 'dictate.overlay'], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=log, bufsize=0)
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            self.lines = Lines()
+            self.on_spawn()
+        kind = message.get('type', 'status')
+        if kind == 'status':
+            self.pending.pop('level', None)
+            self.pending.pop('detail', None)
+        # Only the newest value of each kind matters. Finish a partial JSON line first.
+        self.pending[kind] = message
+        self.flush()
+
+    def writer(self):
+        if self.alive() and (self.partial or self.pending):
+            return self.proc.stdin.fileno()
+
+    def flush(self):
+        if not self.alive():
+            return
+        for kind in (None, 'status', 'detail', 'menu', 'level'):
+            if kind is None:
+                data = self.partial
+            elif kind in self.pending:
+                data = (json.dumps(self.pending[kind], ensure_ascii=False) + '\n').encode()
+            else:
+                continue
+            if not data:
+                continue
             try:
-                self.proc.stdin.write(line)
-                self.proc.stdin.flush()
-                return True
+                count = os.write(self.proc.stdin.fileno(), data)
+            except BlockingIOError:
+                return
             except OSError:
                 self.close()
-        return False
+                return
+            self.pending.pop(kind, None)
+            self.partial = data[count:]
+            if self.partial:
+                return
 
     def on_spawn(self):
         """Replaced by the daemon to replay menu state into a fresh panel."""
@@ -49,11 +77,10 @@ class Panel:
 
     def close(self):
         proc, self.proc = self.proc, None
-        if proc is None:
-            return
-        try:
+        self.pending.clear()
+        self.partial = b''
+        if proc is not None:
             proc.stdin.close()
-            proc.wait(timeout=1)
-        except (OSError, subprocess.TimeoutExpired):
-            proc.terminate()
-        proc.stdout.close()
+            proc.stdout.close()
+            if proc.poll() is None:
+                proc.terminate()

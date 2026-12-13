@@ -50,4 +50,4 @@ def report():
     checks = environment_checks()
     return {'ok': all(c['ok'] for c in checks if c['required']), 'checks': checks,
             'service': installed_status(),
-            'next': '扩展连接后，仍需首次手动完成 ChatGPT 登录、麦克风授权与页面绑定。'}
+            'next': '首次使用请确认 ChatGPT 已登录并允许麦克风访问。按 F9 自动打开或复用听写页。'}

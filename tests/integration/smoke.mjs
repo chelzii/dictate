@@ -744,6 +744,43 @@ assert.equal((await state()).lastTiming.pageReloads,2);
 await back("window.realStart=start.onclick;window.realFinish=finish.onclick;window.ed=document.querySelector('[data-composer-markdown]')");
 console.log('PASS two failed Chrome navigations recover in the original tab');
 
+const rememberControls=()=>back("window.realStart=start.onclick;window.realFinish=finish.onclick;window.ed=document.querySelector('[data-composer-markdown]')");
+const numberOfBackends=()=>work("chrome.tabs.query({url:'https://chatgpt.com/*'}).then(t=>t.length)");
+const totalTabs=await numberOfBackends();
+await resetBackend();
+await backend.cdp.call('Emulation.setFocusEmulationEnabled',{enabled:false});
+assert.equal(await back('document.visibilityState'),'hidden');
+await back('start.onclick=()=>{}'); // UI stays idle after the first click
+const recoveredStart=await sessionStart();
+assert(recoveredStart.ok,JSON.stringify(recoveredStart));
+assert.equal((await state()).backendTabId,backendId);
+assert((await sessionEnd()).ok);
+assert.equal((await state()).lastTiming.startRecovery,true);
+assert.equal((await state()).lastTiming.micState,'not-requested');
+assert.equal((await state()).lastTiming.pageReloads,1);
+assert.equal(await numberOfBackends(),totalTabs);
+assert.deepEqual(await back('[recorded,sent]'),[1,0]);
+console.log('PASS stalled microphone startup recovers once in-place with the original session');
+
+await rememberControls();
+await resetBackend();
+await work(`chrome.storage.session.set({ownedBackendId:${backendId}})`);
+await back("renderMode='noResult'");
+assert((await sessionStart()).ok);
+assert.match((await sessionEnd()).error,/未返回文字/);
+const afterEmpty=await state();
+assert.equal(afterEmpty.backendTabId,undefined);
+assert.equal(afterEmpty.emptyBackend.backendTabId,backendId);
+assert((await sessionStart()).ok);
+assert.notEqual((await state()).dictationSession.backendDocumentId,afterEmpty.emptyBackend.backendDocumentId);
+assert((await sessionEnd()).ok);
+assert.equal((await state()).backendTabId,backendId);
+assert.equal((await state()).lastTiming.pageReason,'recycle');
+assert.equal(await numberOfBackends(),totalTabs);
+assert.equal(await back('sent'),0);
+console.log('PASS explicit retry after empty result reuses the tab but replaces the old document');
+await rememberControls();
+
 await resetBackend();
 assert((await desktop()).ok);
 await browser.call('Target.closeTarget',{targetId:backend.id});

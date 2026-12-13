@@ -65,7 +65,12 @@ window.solid {background-color:#1d1f25;}
 #grip-line {background-color:#71b89d;border-radius:2px;}
 #grip.hover #grip-line {background-color:#a0f4ce;}
 #panel {min-width:236px;background-color:#1d1f25;color:#eef0f4;border:1px solid rgba(255,255,255,.08);border-radius:20px;
-  padding:9px 15px 9px 13px;box-shadow:0 3px 8px rgba(0,0,0,.40);font-family:"Ubuntu Sans",sans-serif;}
+  padding:9px 15px 9px 13px;box-shadow:0 3px 8px rgba(0,0,0,.40);font-family:"Noto Sans CJK SC","Ubuntu Sans",sans-serif;}
+menu.dictate-menu menuitem {padding:6px 12px;}
+menu.dictate-menu menuitem label {
+  font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Micro Hei",sans-serif;
+  font-size:15px;font-weight:500;font-stretch:normal;font-style:normal;
+}
 window.solid #panel {border-radius:0;box-shadow:none;}
 #panel.has-detail {border-radius:14px;}
 #panel.warning {border-color:rgba(242,184,75,.75);}
@@ -120,7 +125,7 @@ class Capsule:
         self.phase = 'idle'
         self.record_started = 0
         self.limit = 480
-        self.fix = None
+        self.fix = self.audio_id = self.click_audio_id = None
         self.live_detail = ''      # from the daemon while a phase lasts (e.g. no sound)
         self.base_detail = ''      # came with the status, or the limit warning
         self.levels = [0.0] * BAR_COUNT
@@ -265,6 +270,7 @@ class Capsule:
         self.stack.connect('notify::transition-running', self.after_slide)
         screen.connect('monitors-changed', lambda *_: GLib.idle_add(self.keep_on_screen))
         self.menu = Gtk.Menu()
+        self.menu.get_style_context().add_class('dictate-menu')
         self.build_menu()
 
     def build_menu(self):
@@ -283,11 +289,18 @@ class Capsule:
             entry.connect('toggled', lambda e: send({'action': 'setting', 'key': key, 'value': e.get_active()}))
             self.menu.append(entry)
 
+        if self.audio_id:
+            audio_id = self.audio_id
+            item('重试上次失败的录音', lambda: send({'action':'retry-audio', 'audioId':audio_id}),
+                 self.phase not in BUSY and self.phase != 'recording')
+            item('清除暂存录音', lambda: send({'action':'discard-audio', 'audioId':audio_id}))
+            self.menu.append(Gtk.SeparatorMenuItem())
         # 复制上次结果 means the last pasted transcript; cancelled ones are only listed below.
         latest = next((h['id'] for h in self.history if not h.get('tag')), None)
         item('复制上次结果', lambda: send({'action': 'copy', 'id': latest}), latest is not None)
         recent = Gtk.MenuItem(label='最近转写')
         submenu = Gtk.Menu()
+        submenu.get_style_context().add_class('dictate-menu')
         for entry in self.history:
             text = ' '.join(entry['text'].split())
             short = text if len(text) <= 22 else text[:22] + '…'
@@ -305,6 +318,7 @@ class Capsule:
         check('按下即录（系统默认麦克风）', 'instantMic', True)
         flex = Gtk.MenuItem(label='reSpeaker 拾音方式')
         modes = Gtk.Menu()
+        modes.get_style_context().add_class('dictate-menu')
         first = None
         for key, title in [('auto', '自动跟踪 · 增强人声'), ('asr', '自动跟踪 · 语音识别'), ('mix', '系统默认混音')]:
             entry = Gtk.RadioMenuItem.new_with_label_from_widget(first, title)
@@ -411,6 +425,7 @@ class Capsule:
 
     def on_press(self, widget, event):
         if event.button == 3:
+            self.build_menu()
             self.menu.popup_at_pointer(event)
             return True
         if event.button != 1:
@@ -442,7 +457,10 @@ class Capsule:
                 self.fold(False)
                 self.idle_id = GLib.timeout_add(3000, self.back_to_idle)
             elif self.phase == 'error' and self.fix:
-                send({'action': self.fix})
+                if self.fix == 'retry-audio':
+                    send({'action': self.fix, 'audioId': self.click_audio_id})
+                else:
+                    send({'action': self.fix})
             return True
         self.drag_to(event)
         self.drag = None
@@ -590,8 +608,10 @@ class Capsule:
             self.hint.set_markup('<b>F8</b> 重新插入   点击复制')
         elif phase == 'error' and message.get('retryAudio'):
             linger = 0
-            self.hint.set_markup('<b>F8</b> 重试录音   <b>F9</b> 重新录')
-            message['detail'] = status + ' 录音暂存 10 分钟，重试前请选好输入框。'
+            self.fix = 'retry-audio'
+            self.click_audio_id = message.get('audioId')
+            self.hint.set_markup('点击或按 <b>F8</b> 重试')
+            message['detail'] = status + ' 录音暂存 10 分钟。请先选好输入框，重试不用讲话。'
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
         elif changed or not recording:
@@ -645,6 +665,7 @@ class Capsule:
         elif kind == 'menu':
             settings = message.get('settings') or {}
             hide_changed = bool(settings.get('autoHide')) != bool(self.settings.get('autoHide'))
+            self.audio_id = message.get('audioId')
             self.history = message.get('history') or []
             self.settings = settings
             self.build_menu()

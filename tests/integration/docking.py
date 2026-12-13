@@ -1,6 +1,7 @@
 """GTK docking regression: private Xvfb display, cache, pointer and keyboard focus."""
 import json
 import os
+import select
 import subprocess
 import tempfile
 import time
@@ -26,7 +27,7 @@ def check(screen, cache):
     def launch():
         hud.unlink(missing_ok=True)
         proc = subprocess.Popen(['/usr/bin/python3', '-m', 'dictate.overlay'], env=env,
-                                stdin=subprocess.PIPE, text=True)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         for _ in range(100):
             if hud.exists() and json.loads(hud.read_text())['shown']:
                 time.sleep(.3)
@@ -113,6 +114,13 @@ def check(screen, cache):
         verify(None, False)
         assert 'edge' not in json.loads((hud.parent / 'floating-position.json').read_text())
         print('PASS restart, click, redock during recording, retry, fast restart and undock')
+        update('error', retryAudio=True, audioId='audio-test', fix='open-backend', status='听写页未响应。')
+        drag()
+        assert select.select([proc.stdout], [], [], 2)[0], 'click was ignored'
+        assert json.loads(proc.stdout.readline()) == {'action':'retry-audio', 'audioId':'audio-test'}
+        assert d.get_input_focus().focus.id == target.id
+        update('idle')
+        print('PASS failed-audio click requests the right recording and keeps keyboard focus')
         drag((145, 320))
         verify('left', True)
         update('idle', type='menu', settings={'autoHide': True})

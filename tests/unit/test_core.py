@@ -260,6 +260,7 @@ class DesktopRegressionTests(unittest.TestCase):
         self.d = Daemon.__new__(Daemon)
         d = self.d
         d.settings = {'sleeping': False, 'autoStopOnPause': True, 'sounds': False}
+        d.history = collections.deque()
         d.record, d.show, d.save_settings, d.command = Mock(), Mock(), Mock(), Mock()
         d.root, d.d, d.panel, d.cancel_code = Mock(), Mock(), Mock(), 8
         d.extension_ready = d.closing = False
@@ -383,7 +384,7 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertIs(d.live, mic)
         d.on_key('toggle', key_at=12)
         self.assertIsNone(d.live)
-        self.assertIs(d.saved_audio, mic)
+        self.assertIs(d.failed_audio, mic)
         self.assertTrue(d.show.call_args.kwargs['retryAudio'])
         d.on_bridge({'type':'mode','bufferedMic':True})
         self.assertEqual(d.phase, 'error')
@@ -397,8 +398,43 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertIs(d.live, mic)
         d.command.assert_called_with('toggle', target=self.target, keyAt=22000, mic=mic.name)
 
-    def test_failed_audio_expires_or_is_superseded(self):
-        for action in ('expire','toggle','sleep'):
+    def test_click_retries_only_current_failed_audio(self):
+        d = self.d
+        d.extension_ready = True
+        d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
+        d.session_id = 'original'
+        d.saved_audio = mic = Mock(data=b'pcm')
+        mic.name = 'Dictate-replayed'
+        d.on_status({'phase':'error','status':'网络中断'})
+        d.on_panel({'action':'retry-audio','audioId':'old'})
+        mic.replay.assert_not_called()
+        with patch.object(BufferedMic,'open') as new_input:
+            for _ in range(2):
+                d.on_panel({'action':'retry-audio','audioId':'original'})
+            new_input.assert_not_called()
+        mic.replay.assert_called_once()
+        self.assertIs(d.live, mic)
+        self.assertIsNone(d.failed_audio)
+        d.command.assert_called_once()
+
+    def test_new_dictation_does_not_erase_a_failed_clip(self):
+        d = self.d
+        d.extension_ready = True
+        d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
+        d.session_id = 'old'
+        d.saved_audio = mic = Mock()
+        d.on_status({'phase':'error','status':'网络中断'})
+        d.on_key('toggle')
+        self.assertFalse(d.current_retry)
+        d.on_status({'phase':'done'})
+        self.assertIs(d.failed_audio, mic)
+        mic.close.assert_not_called()
+        d.on_panel({'action':'discard-audio','audioId':'old'})
+        mic.close.assert_called_once()
+        self.assertEqual(d.phase,'done')
+
+    def test_failed_audio_expires_or_is_cleared_on_sleep(self):
+        for action in ('expire','sleep'):
             d = self.d
             d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
             d.extension_ready = True
@@ -411,8 +447,6 @@ class DesktopRegressionTests(unittest.TestCase):
                 d.on_key('cancel')
             elif action == 'sleep':
                 d.set_sleep(True)
-            else:
-                d.on_key('toggle')
             mic.close.assert_called_once()
             mic.replay.assert_not_called()
             self.assertIsNone(d.saved_audio)

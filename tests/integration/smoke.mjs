@@ -64,7 +64,23 @@ const pause=ms=>new Promise(r=>setTimeout(r,ms));const sockets=[];
 async function connect(url){const ws=new WebSocket(url);await new Promise((r,j)=>{ws.onopen=r;ws.onerror=j;});let id=0;const pending=new Map();const listeners=new Map();ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id){const p=pending.get(m.id);if(p){pending.delete(m.id);m.error?p.reject(Error(JSON.stringify(m.error))):p.resolve(m.result);}}else for(const fn of listeners.get(m.method)||[])fn(m.params,m.sessionId);};sockets.push(ws);return {close:()=>ws.close(),call:(method,params={},sessionId)=>new Promise((resolve,reject)=>{const n=++id;pending.set(n,{resolve,reject});ws.send(JSON.stringify({id:n,method,params,...(sessionId?{sessionId}:{})}));}),on:(name,fn)=>listeners.set(name,[...(listeners.get(name)||[]),fn])};}
 async function evaluate(c,expression){const r=await c.call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;}
 try{
-let port;for(let n=0;n<120;n++){try{port=(await readFile(join(profile,'DevToolsActivePort'),'utf8')).split('\n')[0];break;}catch{}if(chrome.exitCode!==null)throw Error(stderr.slice(-1000));await pause(100);}assert(port,'Chrome startup');const endpoint='http://127.0.0.1:'+port;
+// Cold GitHub runners can take longer than a local browser to initialize a new profile.
+let port;
+const startupDeadline=Date.now()+45000;
+while(Date.now()<startupDeadline){
+  if(chrome.exitCode!==null || chrome.signalCode)throw Error('Chrome exited during startup: '+stderr.slice(-1000));
+  const active=await readFile(join(profile,'DevToolsActivePort'),'utf8').catch(e=>{
+    if(e.code!=='ENOENT')throw e;
+    return '';
+  });
+  if(/^\d+\n/.test(active)){
+    port=active.split('\n')[0];
+    break;
+  }
+  await pause(100);
+}
+assert(port,'Chrome startup timed out: '+stderr.slice(-1000));
+const endpoint='http://127.0.0.1:'+port;
 const version=await (await fetch(endpoint+'/json/version')).json();const browser=await connect(version.webSocketDebuggerUrl);
 const {id:extensionId}=await browser.call('Extensions.loadUnpacked',{path:extension});
 async function tab(url){const t=await(await fetch(endpoint+'/json/new?'+encodeURIComponent(url),{method:'PUT'})).json();return {id:t.id,cdp:await connect(t.webSocketDebuggerUrl)};}

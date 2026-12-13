@@ -5,7 +5,7 @@
 目标是 Ubuntu X11、Google Chrome、Python 3.10+ 和已登录可用的 ChatGPT 网页。用 `echo "$XDG_SESSION_TYPE"` 确認 X11；Wayland 暂不支持。请在自己的桌面终端操作，不使用 sudo 运行安装器。
 
 ```bash
-sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 xclip pipewire-bin
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core xclip pipewire-bin fonts-noto-cjk
 ```
 
 提示音可选安装 `libcanberra-gtk3-bin`。安装器准备自己的虚拟环境，需要 pip 可以安装 python-xlib；pulsectl 是音量和停顿检测的可选依赖。
@@ -55,7 +55,7 @@ python3 scripts/dictate.py doctor
 
 ## 更新
 
-先结束听写，在源码仓库执行 `git pull --ff-only`，或解压新发布包，然后：
+先结束听写并处理待重试的录音和文字。更新会重启服务并清除内存暂存。在源码仓库执行 `git pull --ff-only`，或解压新发布包，然后：
 
 ```bash
 python3 scripts/dictate.py update --source "$PWD"

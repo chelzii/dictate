@@ -15,15 +15,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install virtual desktop dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xclip dbus-daemon at-spi2-core python3-gi gir1.2-atspi-2.0 gir1.2-gtk-3.0 libatk-adaptor fonts-noto-cjk
       - run: python -m pip install -e '.[audio,test]'
       - run: python scripts/check.py
       - name: Verify release version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: python scripts/check-version.py --tag "$RELEASE_TAG"
-      - run: python scripts/package.py
+        run: python scripts/check-version.py --tag "$RELEASE_TAG" --notes "$RUNNER_TEMP/release.md"
+      - name: Package and check the release
+        run: |
+          python scripts/package.py
+          cd dist
+          sha256sum -c *.zip.sha256
       - name: Publish archive and checksum
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" dist/*.zip dist/*.sha256 --verify-tag --generate-notes
+        run: gh release create "$RELEASE_TAG" dist/*.zip dist/*.zip.sha256 --verify-tag --title "dictate $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release.md"

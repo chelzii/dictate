@@ -25,4 +25,27 @@ GTK/PyGObject 使用系统 Python，由 Ubuntu apt 安装，不能仅通过项�
 
 ## 发布
 
-同步 extension/manifest.json、pyproject.toml、package.json 的版本，更新 CHANGELOG，运行全部自动检查并完成相关真实验收，再执行 `python scripts/package.py`。推送 `vX.Y.Z` 标签触发发布工作流，上传 ZIP 与校验文件。当前整理没有创建新发布标签。
+同步 `extension/manifest.json`、`pyproject.toml` 和 `package.json`，在 CHANGELOG.md 顶部新增以版本号开头的二级标题和用户可读的更新说明。开发提交应及时推送对应分支。每个正式版本在 main 分支保留一个可追溯的发布提交及带注释的版本标签。
+
+```bash
+python scripts/check.py
+python scripts/package.py
+version=$(node -p "require('./package.json').version")
+python scripts/check-version.py --tag "v$version" --notes "dist/release-notes.md"
+(cd dist && sha256sum -c "dictate-$version.zip.sha256")
+git status --short
+git diff --check
+```
+
+检查暂存内容和隐私边界，提交后同步 main。确认 GitHub 的 Checks 通过，且本地工作区干净，标签再指向已验证的同一提交。
+
+```bash
+git push origin main
+gh run list --workflow check.yml --limit 3
+git tag -a "v$version" -m "dictate $version" main
+git push origin "v$version"
+gh run list --workflow release.yml --limit 3
+gh release view "v$version"
+```
+
+版本标签触发 Release 工作流，重新检查、构建并上传 ZIP 与 SHA-256 文件，发布说明取自对应版本的 CHANGELOG 条目。发布后核对远端提交、标签和下载文件的校验值。若工作流失败，先检查运行日志，避免覆盖已公开的标签。

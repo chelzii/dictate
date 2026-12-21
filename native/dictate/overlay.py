@@ -42,7 +42,8 @@ BUSY = {'starting', 'transcribing', 'cancelling', 'closing'}
 ICONS = {'done': 'object-select-symbolic', 'copied': 'edit-copy-symbolic', 'error': 'dialog-warning-symbolic',
          'cancelled': 'window-close-symbolic'}
 FIX_HINTS = {'open-backend': '点击处理', 'copy': '点击复制'}
-HISTORY_TAGS = {'cancelled': '［已取消］', 'residue': '［后台残留］'}
+HISTORY_TAGS = {'cancelled': '［已取消］', 'residue': '［后台残留］',
+                'pending': '［待插入］', 'candidate': '［未确认］'}
 # Status texts that only repeat the title are not shown as a detail line.
 REDUNDANT = {'听写已取消。', '文字已填入原输入框。'}
 HINT_SECONDS = 4          # key hints first, then the remaining time
@@ -125,7 +126,8 @@ class Capsule:
         self.phase = 'idle'
         self.record_started = 0
         self.limit = 480
-        self.fix = self.audio_id = self.click_audio_id = None
+        self.fix = self.click_audio_id = None
+        self.clips = []
         self.live_detail = ''      # from the daemon while a phase lasts (e.g. no sound)
         self.base_detail = ''      # came with the status, or the limit warning
         self.levels = [0.0] * BAR_COUNT
@@ -289,12 +291,33 @@ class Capsule:
             entry.connect('toggled', lambda e: send({'action': 'setting', 'key': key, 'value': e.get_active()}))
             self.menu.append(entry)
 
-        if self.audio_id:
-            audio_id = self.audio_id
-            item('重试上次失败的录音', lambda: send({'action':'retry-audio', 'audioId':audio_id}),
-                 self.phase not in BUSY and self.phase != 'recording')
-            item('清除暂存录音', lambda: send({'action':'discard-audio', 'audioId':audio_id}))
+        def submenu_for(parent, label):
+            entry = Gtk.MenuItem(label=label)
+            child = Gtk.Menu()
+            child.get_style_context().add_class('dictate-menu')
+            entry.set_submenu(child)
+            parent.append(entry)
+            return child
+
+        if self.clips:
+            recordings = submenu_for(self.menu, f'待处理录音（{len(self.clips)}）')
+            for clip in self.clips:
+                minutes, seconds = divmod(clip['seconds'], 60)
+                actions = submenu_for(recordings, f"{clip['at']}  {minutes}:{seconds:02}  {clip['reason'][:14]}")
+                for action, label in [('retry-audio', '重试这段录音'), ('discard-audio', '删除这段录音')]:
+                    button = Gtk.MenuItem(label=label)
+                    button.connect('activate', lambda _, key=clip['id'], cmd=action: send({'action':cmd, 'audioId':key}))
+                    button.set_sensitive(not clip['busy'] and (action == 'discard-audio' or
+                                         (self.phase not in BUSY and self.phase != 'recording')))
+                    actions.append(button)
             self.menu.append(Gtk.SeparatorMenuItem())
+        waiting = [h for h in self.history if h.get('tag') in ('pending', 'candidate')]
+        if waiting:
+            texts = submenu_for(self.menu, '待插入文字 · 点击复制')
+            for entry in waiting:
+                button = Gtk.MenuItem(label=f"{entry['at']}  {HISTORY_TAGS[entry['tag']]}{entry['text'][:22]}")
+                button.connect('activate', lambda _, i=entry['id']: send({'action': 'copy', 'id': i}))
+                texts.append(button)
         # 复制上次结果 means the last pasted transcript; cancelled ones are only listed below.
         latest = next((h['id'] for h in self.history if not h.get('tag')), None)
         item('复制上次结果', lambda: send({'action': 'copy', 'id': latest}), latest is not None)
@@ -332,7 +355,7 @@ class Capsule:
         check('只复制，不自动粘贴', 'copyOnly')
         check('停顿 3 秒自动结束', 'autoStopOnPause')
         self.menu.append(Gtk.SeparatorMenuItem())
-        item('关闭听写', self.close_dictation)
+        item('关闭听写（清空暂存录音）' if self.clips else '关闭听写', self.close_dictation)
         self.menu.show_all()
 
     def close_dictation(self):
@@ -588,6 +611,8 @@ class Capsule:
         title, keys, linger = PHASES[phase]
         if phase == 'done' and status in ('已填入原网页。', '已填入原输入框。'):
             title = status.rstrip('。')
+        if phase == 'done' and status.startswith('已请求粘贴'):
+            title = '已请求粘贴，请核对'
         self.title.set_text(title)
         recording = phase == 'recording'
         if entering_recording:
@@ -611,7 +636,7 @@ class Capsule:
             self.fix = 'retry-audio'
             self.click_audio_id = message.get('audioId')
             self.hint.set_markup('点击或按 <b>F8</b> 重试')
-            message['detail'] = status + ' 录音暂存 10 分钟。请先选好输入框，重试不用讲话。'
+            message['detail'] = status + ' 录音已保留。右键可查看待处理录音。'
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
         elif changed or not recording:
@@ -665,7 +690,7 @@ class Capsule:
         elif kind == 'menu':
             settings = message.get('settings') or {}
             hide_changed = bool(settings.get('autoHide')) != bool(self.settings.get('autoHide'))
-            self.audio_id = message.get('audioId')
+            self.clips = message.get('clips') or []
             self.history = message.get('history') or []
             self.settings = settings
             self.build_menu()

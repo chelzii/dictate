@@ -70,7 +70,13 @@ def probe(root, screen):
                 raise AssertionError(f'{title} did not become visible on {screen}')
             wins.append(w)
         a = focus(0)
+        deliver('unbound', a)
+        assert not value(0) and d.pending_insert == 'unbound' and not d.send_bridge.call_args.args[0]['ok']
+        print('PASS missing binding retains the text even when the X11 focus id still matches')
+        d.on_key('toggle')
+        bound()
         deliver('baseline', a)
+        d.on_status(dict(phase='done'))
         assert value(0) == 'baseline'
         d.on_key('toggle')
         d.on_status(dict(phase='transcribing'))

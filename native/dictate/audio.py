@@ -255,10 +255,16 @@ class BufferedMic:
     def data(self):
         return memoryview(self.pcm)[self.offset:]
 
-    def replay(self, key_at):
-        # Never reopen (or even enumerate) physical inputs for a retry.
+    def renew_output(self):
+        # Only the virtual source changes. Capture and its queued samples stay intact.
+        self.detach()
         self.name = 'Dictate-' + os.urandom(8).hex()
         self.open_output()
+        self.detached = False
+
+    def replay(self, key_at):
+        # Never reopen (or even enumerate) physical inputs for a retry.
+        self.renew_output()
         self.offset = 0
         self.ready = self.sent_stop = self.detached = False
         self.key_at = self.stop_at = key_at

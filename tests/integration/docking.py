@@ -76,6 +76,24 @@ def check(screen, cache):
         assert d.get_input_focus().focus.id == target.id
         return g.x, g.y
 
+    # Activate the actual GTK menu entries by id without relying on theme pixel sizes.
+    subprocess.run(['/usr/bin/python3', '-c', """
+from dictate import overlay
+actions = []
+overlay.send = actions.append
+panel = overlay.Capsule()
+clips = [dict(id=k, at='10:00', seconds=32, reason='网络中断', busy=False) for k in ('second','first')]
+panel.on_message(dict(type='menu', clips=clips, history=[dict(id=42, at='10:00', text='样例', tag='candidate')]))
+items = panel.menu.get_children()
+rows = items[0].get_submenu().get_children()
+rows[1].get_submenu().get_children()[0].activate()
+rows[0].get_submenu().get_children()[1].activate()
+items[2].get_submenu().get_children()[0].activate()
+assert actions == [{'action':'retry-audio','audioId':'first'},
+                   {'action':'discard-audio','audioId':'second'},
+                   {'action':'copy','id':42}], actions
+"""], env=env, check=True, timeout=15)
+    print('PASS GTK menu retries, deletes and copies the selected entries by id')
     proc, win = launch()
     try:
         verify(None, False)

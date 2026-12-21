@@ -52,9 +52,14 @@ class BindingTests(unittest.TestCase):
 
     def test_preview_changed_in_original_chat(self):
         self.row.get_name.return_value = '示例 收到新消息'
-        self.spi.Text.get_text.side_effect = ['', '好😀ABC']
+        self.spi.Text.get_text.side_effect = ['', '好😀ABC', '好😀ABC']
         self.assertTrue(self.snapshot.insert('好😀ABC'))
         self.editor.insert_text.assert_called_once_with(0, '好😀ABC', 6)
+
+    def test_editor_reverts_text_after_returning_success(self):
+        self.spi.Text.get_text.side_effect = ['', 'test', '']
+        self.assertFalse(self.snapshot.insert('test'))
+        self.editor.insert_text.assert_called_once()
 
     def test_same_chat_draft_changed(self):
         self.spi.Text.get_text.return_value = '新草稿'

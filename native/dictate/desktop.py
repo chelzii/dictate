@@ -168,7 +168,10 @@ class Snapshot:
                 return False
             node.delete_text(self.start, self.end)
             actual = Atspi.Text.get_text(node, 0, -1)
-        return actual == expected
+        if actual != expected:
+            return False
+        time.sleep(.15)
+        return self.identity() == self.context and Atspi.Text.get_text(node, 0, -1) == expected
 
 
 def bind(pid, wechat):

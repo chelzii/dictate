@@ -65,6 +65,7 @@ class FocusTests(unittest.TestCase):
 class PendingInsertTests(unittest.TestCase):
     def daemon(self):
         daemon = Daemon.__new__(Daemon)
+        daemon.clips = {}
         daemon.pending_insert = '保留的转写'
         daemon.phase = 'error'
         daemon.settings = {'sleeping': False}
@@ -86,7 +87,7 @@ class PendingInsertTests(unittest.TestCase):
         self.assertIsNone(daemon.pending_insert)
         self.assertEqual(daemon.history[0]['text'], '保留的转写')
         daemon.send_bridge.assert_called_once_with({
-            'type': 'retry-insert-result', 'ok': True, 'status': '文字已重新插入当前输入框。'})
+            'type': 'retry-insert-result', 'ok': True, 'status': '已请求粘贴，请核对输入框。'})
 
     def test_failed_retry_remains_pending(self):
         daemon = self.daemon()
@@ -111,7 +112,7 @@ class PendingInsertTests(unittest.TestCase):
         self.assertEqual(daemon.pending_insert, '新的转写')
         self.assertEqual(daemon.history[0]['text'], '新的转写')
         daemon.send_bridge.assert_called_once_with({
-            'type': 'insert-result', 'requestId': '7', 'ok': False, 'error': '输入焦点已改变'})
+            'type': 'insert-result', 'requestId': '7', 'ok': False, 'error': '未确认原输入框。请点进目标框后按 F8，或点击复制。'})
 
     @patch('dictate.daemon.set_clipboard')
     def test_recent_menu_and_pending_copy_survive_late_history(self, copy):
@@ -259,6 +260,7 @@ class DesktopRegressionTests(unittest.TestCase):
     def setUp(self):
         self.d = Daemon.__new__(Daemon)
         d = self.d
+        d.clips = {}
         d.settings = {'sleeping': False, 'autoStopOnPause': True, 'sounds': False}
         d.history = collections.deque()
         d.record, d.show, d.save_settings, d.command = Mock(), Mock(), Mock(), Mock()
@@ -375,7 +377,7 @@ class DesktopRegressionTests(unittest.TestCase):
     def test_bridge_loss_during_speech_keeps_input_until_second_f9(self):
         d = self.d
         d.pending_insert, d.pending, d.phase = None, None, 'recording'
-        d.live = mic = Mock(stop_at=None, first_ms=8)
+        d.live = mic = Mock(stop_at=None, first_ms=8, pcm=b"a", BYTES_PER_SECOND=96000)
         mic.detach.side_effect = lambda: setattr(mic, 'detached', True)
         mic.finish.side_effect = lambda *args: setattr(mic, 'stop_at', 12)
         d.bridge = Mock()
@@ -384,7 +386,7 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertIs(d.live, mic)
         d.on_key('toggle', key_at=12)
         self.assertIsNone(d.live)
-        self.assertIs(d.failed_audio, mic)
+        self.assertIs(next(iter(d.clips.values()))[0], mic)
         self.assertTrue(d.show.call_args.kwargs['retryAudio'])
         d.on_bridge({'type':'mode','bufferedMic':True})
         self.assertEqual(d.phase, 'error')
@@ -394,7 +396,7 @@ class DesktopRegressionTests(unittest.TestCase):
             d.on_key('cancel', key_at=22)
             new_input.assert_not_called()
         mic.replay.assert_called_once_with(22)
-        self.assertIsNone(d.retry_until)
+        self.assertIsNone(d.retry_id)
         self.assertIs(d.live, mic)
         d.command.assert_called_with('toggle', target=self.target, keyAt=22000, mic=mic.name)
 
@@ -403,7 +405,7 @@ class DesktopRegressionTests(unittest.TestCase):
         d.extension_ready = True
         d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
         d.session_id = 'original'
-        d.saved_audio = mic = Mock(data=b'pcm')
+        d.saved_audio = mic = Mock(data=b'pcm', pcm=b'pcm', BYTES_PER_SECOND=96000)
         mic.name = 'Dictate-replayed'
         d.on_status({'phase':'error','status':'网络中断'})
         d.on_panel({'action':'retry-audio','audioId':'old'})
@@ -414,7 +416,7 @@ class DesktopRegressionTests(unittest.TestCase):
             new_input.assert_not_called()
         mic.replay.assert_called_once()
         self.assertIs(d.live, mic)
-        self.assertIsNone(d.failed_audio)
+        self.assertIs(d.clips['original'][0], mic)
         d.command.assert_called_once()
 
     def test_new_dictation_does_not_erase_a_failed_clip(self):
@@ -422,35 +424,102 @@ class DesktopRegressionTests(unittest.TestCase):
         d.extension_ready = True
         d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
         d.session_id = 'old'
-        d.saved_audio = mic = Mock()
+        d.saved_audio = mic = Mock(pcm=b"a", BYTES_PER_SECOND=96000)
         d.on_status({'phase':'error','status':'网络中断'})
         d.on_key('toggle')
         self.assertFalse(d.current_retry)
         d.on_status({'phase':'done'})
-        self.assertIs(d.failed_audio, mic)
+        self.assertIs(next(iter(d.clips.values()))[0], mic)
         mic.close.assert_not_called()
         d.on_panel({'action':'discard-audio','audioId':'old'})
         mic.close.assert_called_once()
         self.assertEqual(d.phase,'done')
 
-    def test_failed_audio_expires_or_is_cleared_on_sleep(self):
-        for action in ('expire','sleep'):
-            d = self.d
-            d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
-            d.extension_ready = True
-            d.settings['sleeping'] = False
-            d.saved_audio = mic = Mock()
-            d.on_status({'phase':'error','status':'网络中断'})
-            self.assertTrue(d.retry_until)
-            if action == 'expire':
-                d.retry_until = -1
-                d.on_key('cancel')
-            elif action == 'sleep':
-                d.set_sleep(True)
-            mic.close.assert_called_once()
-            mic.replay.assert_not_called()
-            self.assertIsNone(d.saved_audio)
-            self.assertIsNone(d.retry_until)
+    def queue_recording(self, key):
+        d = self.d
+        d.pending_insert, d.pending, d.phase = None, None, 'transcribing'
+        d.extension_ready = True
+        d.session_id = key
+        d.saved_audio = mic = Mock(pcm=b'pcm', data=b'pcm', BYTES_PER_SECOND=96000)
+        mic.name = key + '-retry'
+        d.on_status({'phase':'error', 'status':'网络中断'})
+        return mic
+
+    def test_failed_audio_has_no_timer_or_silent_eviction(self):
+        a, b = self.queue_recording('a'), self.queue_recording('b')
+        d = self.d
+        d.recording = d.grab_retry = None
+        with patch('dictate.daemon.time.monotonic', return_value=1e12):
+            self.assertIsNone(d.timeout())
+            d.on_panel({'action':'retry-audio','audioId':'a'})
+        self.assertIs(d.live, a)
+        self.assertEqual(list(d.clips), ['a','b'])
+        d.on_panel({'action':'discard-audio','audioId':'a'})
+        d.on_key('cancel')
+        d.on_status({'phase':'cancelled'})
+        a.close.assert_not_called()
+        self.assertIs(d.clips['a'][0],a)
+        d.set_sleep(True)
+        self.assertFalse(d.clips)
+        a.close.assert_called_once()
+        b.close.assert_called_once()
+
+    def test_further_failure_preserves_id_and_success_releases_only_that_audio(self):
+        d = self.d
+        a, b = self.queue_recording('a'), self.queue_recording('b')
+        a.stop_at = 3
+        d.on_panel({'action':'retry-audio','audioId':'a'})
+        d.on_status({'phase':'error','status':'中断'})
+        self.assertEqual(d.retry_id, 'a')
+        self.assertEqual(len(d.clips), 2)
+        d.on_key('cancel')
+        d.on_status({'phase':'transcribing'})
+        d.send_bridge=Mock()
+        d.complete_insert({'web':True, 'text':'好的'})
+        self.assertEqual(list(d.clips), ['b'])
+        a.close.assert_called_once()
+        b.close.assert_not_called()
+
+    def test_device_reconnect_never_reopens_live_input_or_changes_session(self):
+        d = self.d
+        d.live = mic = Mock(name='source', ready=False, detached=False)
+        mic.name, d.session_id = 'old-device', 'same-session'
+        mic.renew_output.side_effect = lambda: setattr(mic,'name','new-device')
+        d.send_bridge = Mock()
+        message = dict(type='renew-audio',sessionId=d.session_id,mic=mic.name)
+        with patch.object(BufferedMic,'open') as capture:
+            d.on_bridge(dict(message,sessionId='stale'))
+            mic.renew_output.assert_not_called()
+            d.on_bridge(message)
+            self.assertEqual(d.send_bridge.call_args.args[0]['mic'],'new-device')
+            self.assertEqual(d.session_id,'same-session')
+            mic.ready = True
+            d.on_bridge(dict(message,mic=mic.name))
+            self.assertFalse(d.send_bridge.call_args.args[0]['ok'])
+            capture.assert_not_called()
+            mic.renew_output.assert_called_once()
+
+    def test_full_list_blocks_capture_until_one_clip_resolved(self):
+        d = self.d
+        d.settings['instantMic'] = True
+        for i in range(5):
+            self.queue_recording(str(i))
+        with patch.object(BufferedMic,'open') as capture:
+            d.on_key('toggle')
+            capture.assert_not_called()
+        self.assertEqual(len(d.clips),5)
+        self.assertIn('未录音', d.show.call_args.args[1])
+
+    def test_never_auto_paste_replayed_or_unbound_text(self):
+        d = self.d
+        d.paste, d.send_bridge = Mock(), Mock()
+        for reason in [None, 'replay']:
+            d.saved_audio = Mock(stop_reason=reason)
+            d.complete_insert({'target':self.target,'text':'文字'})
+            self.assertFalse(d.send_bridge.call_args.args[0]['ok'])
+            self.assertEqual(d.history[0]['tag'],'pending')
+            self.assertEqual(d.pending_insert,'文字')
+        d.paste.assert_not_called()
 
     def test_receiving_text_releases_audio_even_if_paste_failed(self):
         d = self.d
@@ -459,7 +528,7 @@ class DesktopRegressionTests(unittest.TestCase):
         d.on_status({'phase':'transcribing'})
         self.assertIsNone(d.live)
         self.assertIs(d.saved_audio, mic)
-        self.assertIsNone(d.retry_until)
+        self.assertIsNone(d.retry_id)
         d.paste = Mock(side_effect=ValueError('目标已更换'))
         d.remember, d.send_bridge = Mock(),Mock()
         d.complete_insert({'text':'返回结果'})

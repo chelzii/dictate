@@ -70,12 +70,14 @@ def chrome_running():
     return False
 
 
+MAX_CLIPS = 5
+
+
 class Daemon:
     editor = None
     live = None
     saved_audio = None         # current transcription, no open devices
-    failed_audio = None        # one failed clip, independent of a subsequent F9
-    retry_until = retry_session = None
+    retry_id = None            # the failed clip offered by the current F8 prompt
     detached_reason = None
     flex_routes = None
     supports_mic = False
@@ -109,6 +111,7 @@ class Daemon:
         self.pending = None          # key replayed once Chrome/the extension connects
         self.serial = 0
         self.restore = None          # (deadline, our_text, previous)
+        self.clips = {}  # id -> original PCM owner and its menu metadata
         self.history = collections.deque(maxlen=HISTORY_SIZE)
         self.pending_insert = None   # latest transcript whose desktop paste failed
         self.recording = None        # per-recording meter/limit bookkeeping
@@ -134,7 +137,7 @@ class Daemon:
         write_json(self.settings_path, self.settings)
 
     def record(self, **values):
-        self.status.update(values, pendingAudio=bool(self.retry_until))
+        self.status.update(values, pendingAudio=bool(self.clips), pendingAudioCount=len(self.clips))
         write_json(CACHE / 'desktop-status.json', self.status)
 
     def show(self, phase, status='', **extra):
@@ -144,19 +147,28 @@ class Daemon:
 
     @property
     def current_retry(self):
-        return self.failed_audio is not None and self.retry_session == self.session_id
+        return self.retry_id is not None
 
     def push_menu(self):
         if self.panel.alive():
             # The menu only displays the first 22 characters. Copy still uses the full text by id.
             items = [{**item, 'text': ' '.join(item['text'].split())[:23]} for item in self.history]
             self.panel.send({'type': 'menu', 'history': items, 'settings': self.settings,
-                             'audioId': self.retry_session})
+                             'clips': [dict(info, id=key, busy=mic is self.live or mic is self.saved_audio)
+                                       for key, (mic, info) in reversed(self.clips.items())]})
 
     def remember(self, text, tag=None):
         # A late cancelled result can shift the menu while it is open.
         self.history.appendleft({'id': time.monotonic_ns(), 'text': text, 'at': time.strftime('%H:%M'), 'tag': tag})
         self.push_menu()
+
+    def mark_pending(self, text, pending):
+        for entry in self.history:
+            if entry['text'] == text and entry.get('tag') in (None, 'pending'):
+                if pending != (entry.get('tag') == 'pending'):
+                    entry['tag'] = 'pending' if pending else None
+                    self.push_menu()
+                break
 
     def update_setting(self, key, value):
         if key in DEFAULT_SETTINGS and key != 'sleeping':
@@ -185,8 +197,8 @@ class Daemon:
             self.release_editor()
             self.deferred = self.retry_on_release = None
             self.f8_held = False
-            self.forget_audio(all_clips=True)
             self.close_mic()
+            self.forget_audio(all_clips=True)
             self.pending = None
             self.phase = 'sleeping'
             self.root.ungrab_key(self.cancel_code, X.AnyModifier)
@@ -253,20 +265,24 @@ class Daemon:
             self.editor.close()
             self.editor = None
 
-    def on_key(self, action, key_at=None):
+    def on_key(self, action, key_at=None, clip_id=None):
         key_at = key_at or time.time()
         replay = action == 'retry-audio' or (action == 'cancel' and self.current_retry and self.phase == 'error')
         if replay:
-            if not self.failed_audio or self.live or self.closing or self.sleeping or self.phase in ACTIVE_PHASES:
+            clip_id = clip_id or self.retry_id
+            if clip_id not in self.clips or self.live or self.closing or self.sleeping or self.phase in ACTIVE_PHASES:
                 return
-            if time.monotonic() >= self.retry_until:
-                self.expire_audio()
-                return
-            if not self.replay_audio(key_at, failed=True):
-                self.show('error', '无法创建临时音频设备。', retryAudio=True, audioId=self.retry_session)
+            if not self.replay_audio(key_at, clip_id):
+                self.phase, self.retry_id = 'error', clip_id
+                self.record(phase=self.phase, status='无法创建临时音频设备。')
+                self.show('error', '无法创建临时音频设备。', retryAudio=True, audioId=clip_id)
                 return
         start = replay or action == 'toggle' and not self.live and (self.phase not in ACTIVE_PHASES or self.cancelled)
         if start and not self.closing:
+            if not replay and len(self.clips) >= MAX_CLIPS and self.settings.get('instantMic'):
+                self.show('error', '本次未录音。请先右键处理待重试录音。', detail='待处理录音已满，请先重试或删除一段')
+                return
+            self.retry_id = None
             self.forget_audio()
         if (start and not replay and not self.closing and self.settings.get('instantMic')
                 and (not self.extension_ready or self.supports_mic)):
@@ -317,6 +333,8 @@ class Daemon:
                 if self.editor:
                     fields['target'] = dict(target, nativeEditor=True)
             self.session_id = self.live.name if self.live else os.urandom(12).hex()
+            if replay:
+                self.clip_event('retry', clip_id)
             self.cancelled = False
             self.phase = 'starting'
             self.pending_insert = None
@@ -346,6 +364,7 @@ class Daemon:
             fields['copyOnly'] = True
         if fields.get('finishMic'):
             fields.update(firstAudioMs=self.live.first_ms, backlogMs=self.backlog_ms,
+                          audioDurationMs=round(len(self.live.pcm) * 1000 / BufferedMic.BYTES_PER_SECOND),
                           inputAudio=self.live.quality.summary())
         if action in ('toggle', 'cancel') and self.session_id:
             fields['sessionId'] = self.session_id
@@ -398,9 +417,10 @@ class Daemon:
             self.show('error', message, retryInsert=True, fix='copy')
             self.send_bridge({'type': 'retry-insert-result', 'ok': False, 'error': message})
             return True
+        self.mark_pending(text, False)
         self.pending_insert = None
         self.phase = 'copied' if copied else 'done'
-        status = '已复制到剪贴板。' if copied else '文字已重新插入当前输入框。'
+        status = '已复制到剪贴板。' if copied else '已请求粘贴，请核对输入框。'
         self.record(phase=self.phase, status=status, pendingInsert=False)
         self.show(self.phase, status)
         self.send_bridge({'type': 'retry-insert-result', 'ok': True, 'status': status,
@@ -552,6 +572,17 @@ class Daemon:
             self.on_status(message)
         elif kind == 'progress' and self.phase == 'transcribing':
             self.panel.send({'type': 'detail', 'text': message.get('detail', '')})
+        elif kind == 'renew-audio':
+            mic = self.live
+            ok = bool(mic and self.session_id == message.get('sessionId') and not self.cancelled
+                      and not mic.ready and not mic.detached and mic.name == message.get('mic'))
+            if ok:
+                try:
+                    mic.renew_output()
+                except OSError:
+                    ok = False
+            self.send_bridge({'type': 'replay-result', 'ok': ok, 'requestId': message.get('requestId'),
+                              'mic': mic.name if ok else None})
         elif kind == 'replay-audio':
             # Same target and session. Only the extension that stopped this audio can resume it.
             ok = (message.get('sessionId') == self.session_id and self.phase == 'transcribing'
@@ -571,6 +602,7 @@ class Daemon:
             text = message.get('text')
             if isinstance(text, str) and text and len(text.encode()) <= MAX_TEXT:
                 self.pending_insert = text
+                self.mark_pending(text, True)
         elif kind == 'history':
             # A cancelled transcript (or text cleared from the backend page): never pasted,
             # but kept in 最近转写 so it can still be copied.
@@ -598,7 +630,7 @@ class Daemon:
         text = message.get('text')
         valid = isinstance(text, str) and text and len(text.encode()) <= MAX_TEXT
         if valid and not cancelled:
-            self.forget_audio()  # Text now owns recovery, even if paste fails.
+            self.forget_audio(resolved=True)  # The transcript now owns recovery.
         if cancelled:
             answer = {'ok': False, 'cancelled': True, 'error': '听写已取消。'}
         else:
@@ -619,12 +651,10 @@ class Daemon:
                         self.editor.insert(text)
                         bound = True
                         self.record(lastInsertLength=len(text), lastInsertAt=time.time(), desktopBound=True)
-                    elif self.saved_audio and self.saved_audio.stop_reason == 'replay':
-                        raise ValueError('录音已转写，未确认输入位置。请点进目标框后按 F8。')
-                    elif (message.get('target') or {}).get('nativeEditor'):
-                        raise ValueError('桌面输入框的绑定已失效，请确认目标后按 F8。')
                     else:
-                        self.paste(text, message.get('target'))
+                        # An X11 focus id identifies the window, not a particular editor.
+                        # Only an explicit F8 may issue a blind Ctrl+V.
+                        raise ValueError('未确认原输入框。请点进目标框后按 F8，或点击复制。')
                 self.pending_insert = None
                 answer = {'ok': True, 'copied': copied}
                 if bound:
@@ -637,7 +667,8 @@ class Daemon:
             self.release_editor()
         self.send_bridge({'type': 'insert-result', 'requestId': message.get('requestId'), **answer})
         if valid:
-            self.remember(text, 'cancelled' if cancelled else None)
+            tag = None if answer['ok'] else ('cancelled' if cancelled else 'pending')
+            self.remember(text, tag)
 
     def on_status(self, message):
         phase = message.get('phase', 'idle')
@@ -658,6 +689,7 @@ class Daemon:
         if self.closing or self.sleeping:
             return
         if phase == 'starting':
+            self.retry_id = None
             self.pending_insert = None
             if not self.live:
                 self.forget_audio()
@@ -678,15 +710,14 @@ class Daemon:
         if phase not in ('starting', 'recording'):
             self.close_mic()
         if phase == 'error' and self.saved_audio and not self.pending_insert:
-            if self.failed_audio:
-                self.failed_audio.close()
-            self.failed_audio, self.saved_audio = self.saved_audio, None
-            self.retry_until = time.monotonic() + 600
-            self.retry_session = self.session_id
+            self.retry_id = self.keep_clip(self.saved_audio, message.get('status'))
+            self.saved_audio = None
             self.push_menu()
-            message = dict(message, retryAudio=True, audioId=self.retry_session)
+            message = dict(message, retryAudio=True, audioId=self.retry_id)
         elif phase in ('done', 'copied', 'cancelled', 'cancelling'):
-            self.forget_audio()
+            self.forget_audio(resolved=phase in ('done', 'copied'))
+        if phase in ('cancelled', 'done', 'copied') and self.clips:
+            self.push_menu()
         if self.live and self.live.detached and phase == 'recording':
             return
         if self.live and phase == 'recording' and not self.live.ready:
@@ -742,56 +773,81 @@ class Daemon:
         # Rotate by file size instead of re-reading the entire log after each sentence.
         if entry.get('bufferedMic') and not self.is_stale(entry):
             entry['firstAudioMs'] = self.status.get('firstAudioMs')
+        self.append_log(self.timings, entry)
+
+    def clip_event(self, event, key):
+        if hasattr(self, 'timings'):
+            self.append_log(self.timings.with_name('recovery.jsonl'), {
+                'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'event': event,
+                'clipId': key, 'sessionId': self.session_id, 'count': len(self.clips)})
+
+    @staticmethod
+    def append_log(path, entry):
         try:
-            with self.timings.open('a') as f:
+            with path.open('a') as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + '\n')
-            if self.timings.stat().st_size > 1024 * 1024:
-                lines = self.timings.read_text().splitlines()
-                self.timings.write_text('\n'.join(lines[-500:]) + '\n')
+            if path.stat().st_size > 1024 * 1024:
+                lines = path.read_text().splitlines()
+                path.write_text('\n'.join(lines[-500:]) + '\n')
         except OSError:
             pass
 
     # ---- recording: meter, silence and limit ---------------------------------------------------
-    def replay_audio(self, key_at, *, failed=False):
-        mic = self.failed_audio if failed else self.saved_audio
+    def clip_id(self, mic):
+        return next((key for key, (saved, _) in self.clips.items() if mic is saved), None)
+
+    def keep_clip(self, mic, reason):
+        key = self.clip_id(mic)
+        if key is None:
+            key = self.session_id or os.urandom(8).hex()
+            self.clips[key] = mic, {'at': time.strftime('%H:%M:%S'),
+                                    'seconds': max(1, round(len(mic.pcm) / mic.BYTES_PER_SECOND))}
+        self.clips[key][1]['reason'] = (reason or '听写中断')[:28]
+        self.clip_event('retained', key)
+        return key
+
+    def replay_audio(self, key_at, clip_id=None):
+        # Replay borrows the original buffer. Cancellation and another failure keep it intact.
+        mic = self.clips[clip_id][0] if clip_id else self.saved_audio
         try:
             mic.replay(key_at)
         except OSError:
             mic.detach()
             return False
-        self.live = mic
-        if failed:
-            self.failed_audio = self.retry_until = self.retry_session = None
+        self.live, self.saved_audio = mic, None
+        if clip_id:
             self.push_menu()
-        else:
-            self.saved_audio = None
-        self.backlog_ms = round(len(self.live.data) * 1000 / BufferedMic.BYTES_PER_SECOND)
+        self.backlog_ms = round(len(mic.data) * 1000 / BufferedMic.BYTES_PER_SECOND)
         return True
 
-    def forget_audio(self, *, all_clips=False):
-        if self.saved_audio:
-            self.saved_audio.close()
-            self.saved_audio = None
-        if all_clips and self.failed_audio:
-            self.failed_audio.close()
-            self.failed_audio = self.retry_until = self.retry_session = None
+    def remove_clip(self, key, reason):
+        mic, _ = self.clips.pop(key)
+        mic.close()
+        self.clip_event(reason, key)
+        if self.retry_id == key:
+            self.retry_id = None
 
-    def expire_audio(self):
-        current = self.current_retry
-        if self.failed_audio:
-            self.failed_audio.close()
-        self.failed_audio = self.retry_until = self.retry_session = None
-        self.push_menu()
-        if current and self.phase == 'error':
-            self.phase = 'idle'
-            self.record(phase='idle', status='已释放暂存的录音。')
-            self.show('idle')
+    def release_mic(self, mic, resolved=False):
+        key = self.clip_id(mic)
+        if not key:
+            mic.close()
+        elif resolved:
+            self.remove_clip(key, 'transcribed')
+            self.push_menu()
         else:
-            self.record()
+            mic.detach()  # keep PCM, release only the temporary PipeWire device
+
+    def forget_audio(self, *, all_clips=False, resolved=False):
+        if self.saved_audio:
+            self.release_mic(self.saved_audio, resolved)
+            self.saved_audio = None
+        if all_clips:
+            for key in list(self.clips):
+                self.remove_clip(key, 'closed')
 
     def close_mic(self):
         if self.live:
-            self.live.close()
+            self.release_mic(self.live)
             self.live = None
             self.stop_recording()
 
@@ -936,8 +992,8 @@ class Daemon:
                 return
             self.pending = None
             self.release_editor()
-            self.forget_audio(all_clips=True)
             self.close_mic()
+            self.forget_audio(all_clips=True)
             if self.extension_ready:
                 self.closing = True
                 self.record(phase='closing')
@@ -946,14 +1002,21 @@ class Daemon:
             else:
                 self.set_sleep(True)
         elif action in ('retry-audio', 'discard-audio'):
-            if not self.retry_session or message.get('audioId') != self.retry_session:
+            key = message.get('audioId')
+            if key not in self.clips:
+                return
+            mic, _ = self.clips[key]
+            if mic is self.live or mic is self.saved_audio:
                 return
             if action == 'discard-audio':
-                self.expire_audio()
-            elif self.pending_insert:
-                self.show('error', '请先按 F8 恢复待插入的文字。', retryInsert=True, fix='copy')
+                if self.retry_id == key and self.phase == 'error':
+                    self.phase = 'idle'
+                    self.show('idle')
+                self.remove_clip(key, 'deleted')
+                self.push_menu()
+                self.record(phase=self.phase)
             else:
-                self.on_key('retry-audio')
+                self.on_key('retry-audio', clip_id=key)
         elif action == 'copy':
             entry_id = message.get('id')
             if entry_id is None:
@@ -981,8 +1044,6 @@ class Daemon:
         deadlines = [self.restore[0]] if self.restore else []
         if self.deferred:
             deadlines.append(self.deferred[0])
-        if self.retry_until:
-            deadlines.append(self.retry_until)
         if self.pending:
             deadlines.append(self.pending['deadline'])
         if self.recording or self.live:
@@ -1065,8 +1126,6 @@ class Daemon:
             self.recording_tick()
             if self.grab_retry is not None and time.monotonic() >= self.grab_retry:
                 self.grab_keys()
-            if self.retry_until and time.monotonic() >= self.retry_until:
-                self.expire_audio()
             if self.pending and time.monotonic() > self.pending['deadline']:
                 self.pending = None
                 self.record(pending=None)
@@ -1074,8 +1133,8 @@ class Daemon:
 
     def shutdown(self):
         self.release_editor()
-        self.forget_audio(all_clips=True)
         self.close_mic()
+        self.forget_audio(all_clips=True)
         if self.candidate:
             self.candidate.close()
         for code in self.codes:

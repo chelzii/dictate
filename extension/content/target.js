@@ -1,5 +1,5 @@
 (() => {
-  const BUILD='editing-4';
+  const BUILD='editing-5';
   if (globalThis.__backgroundDictationTarget?.build===BUILD) return;
   globalThis.__backgroundDictationTarget?.dispose?.();
   const snapshots = new Map();
@@ -129,8 +129,19 @@
         ? s.el.value!==s.original.slice(0,s.start)+text+s.original.slice(s.end)
         : s.range.collapsed && s.el.innerHTML===s.original))
       throw Error('网页未保留插入内容，请检查原输入框。');
-    snapshots.delete(token);
+    s.after = s.kind==='value' ? s.el.value : s.el.textContent;
+    // Rich editors may store line breaks as elements, not text nodes.
+    if (s.kind==='editable') {
+      const plain=value=>value.replace(/[\r\n]/g,'').replace(/\u00a0/g,' ');
+      if (!plain(s.after).includes(plain(text))) throw Error('网页未保留完整文字，请核对原框。');
+    }
     return {ok:true};
+  }
+  function verify(token) {
+    const s=snapshots.get(token);
+    if (!s?.el.isConnected || location.href!==s.url || s.after===undefined) return false;
+    const current=s.kind==='value' ? s.el.value : s.el.textContent;
+    return current===s.after;
   }
   const onKeyDown=event=>{
     if(event.key==='Escape' && event.isTrusted && snapshots.size){
@@ -140,5 +151,5 @@
   };
   document.addEventListener('keydown',onKeyDown,true);
   function dispose(){document.removeEventListener('keydown',onKeyDown,true);clearTimeout(statusTimer);statusNode?.remove();snapshots.clear();}
-  globalThis.__backgroundDictationTarget = {build:BUILD,focused,capture,insert,status,dispose,forget:token=>snapshots.delete(token)};
+  globalThis.__backgroundDictationTarget = {build:BUILD,focused,capture,insert,verify,status,dispose,forget:token=>snapshots.delete(token)};
 })();

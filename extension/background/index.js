@@ -5,6 +5,7 @@ const watchdog=id=>'dictation-watchdog-'+id;
 // A fresh id per service-worker lifetime; the page script re-injects itself when it differs.
 const BUILD=crypto.randomUUID();
 // Keep 250 ms of text stability, counting time already observed before the idle button.
+const TRANSCRIBE_TIMEOUT_MS=90000;
 const STABLE_MS=250;
 const READY_STABLE_MS=80;
 // An empty editor is inconclusive. Do not reuse that document for another recording.
@@ -101,12 +102,15 @@ async function captureEditor(s,tabId){
   const documents=results.map(r=>r.documentId).filter(Boolean);
   if(!documents.length)throw Error('无法取得目标文档标识。');
   const candidates=await chrome.scripting.executeScript({target:{tabId,documentIds:documents},
-    func:()=>!!globalThis.__backgroundDictationTarget?.focused()});
+    func:token=>{
+      const api=globalThis.__backgroundDictationTarget;
+      if(!api?.focused())return null;
+      try{return api.capture(token);}catch(e){return {error:e.message};}
+    },args:[s.id]});
   const focused=candidates.filter(r=>r.result);
   if(focused.length!==1)throw Error('无法访问当前输入文档，跨域 iframe 需要相应站点权限。');
-  const ref={targetTabId:tabId,targetDocumentId:focused[0].documentId};
-  await target(ref,'capture',s.id);
-  Object.assign(s,ref);
+  if(focused[0].result.error)throw Error(focused[0].result.error);
+  Object.assign(s,{targetTabId:tabId,targetDocumentId:focused[0].documentId});
 }
 async function target(s,method,...args){
   if(!s.targetDocumentId)return;
@@ -115,6 +119,17 @@ async function target(s,method,...args){
   },args:[method,args]});
   if(!result[0]?.result?.ok)throw Error(result[0]?.result?.error || '原输入页面已失效。');
   return result[0].result.value;
+}
+async function insertVerified(s,text){
+  s.t.delivery='web-rejected';
+  await target(s,'insert',s.id,text);
+  mark(s,'written');
+  // Time this in the worker. Background tabs can throttle their own timers.
+  await pause(160);
+  s.t.delivery='web-not-retained';
+  if(!await target(s,'verify',s.id))
+    throw Error('网页未保留插入结果，请核对原框，文字已保留。');
+  s.t.delivery='web-verified';
 }
 // The desktop panel already shows progress; the in-page bubble is only a fallback without the native host.
 async function toast(s,text,error=false,ttl=0){
@@ -125,11 +140,11 @@ function reportTiming(s,outcome,error){
   const t=s?.t;if(!t)return;
   const span=(a,b)=>t[a] && t[b]?t[b]-t[a]:undefined;
   const entry={at:new Date().toISOString(),version:chrome.runtime.getManifest().version,sessionId:s.id,
-    firstAudioMs:t.firstAudioMs,backlogMs:t.backlogMs,inputAudio:t.inputAudio,cleanupMs:span('inserted','cleaned'),
+    firstAudioMs:t.firstAudioMs,audioDurationMs:t.audioDurationMs,backlogMs:t.backlogMs,inputAudio:t.inputAudio,cleanupMs:span('inserted','cleaned'),
     offlineMs:t.offlineMs,pageReloads:t.reloads,webRetries:t.webRetries,offlineReplay:t.offlineReplay,
-    startRecovery:t.startRecovery,micState:t.micState,
+    startRecovery:t.startRecovery,micState:t.micState,renewedMic:t.renewedMic,pageBlocked:t.pageBlocked,
     pageReason:t.pageReason,editorBound:!!s.targetDocumentId || !!s.desktopBound,desktopBound:s.desktopBound,
-    editorIssue:s.editorIssue,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
+    editorIssue:s.editorIssue,delivery:t.delivery,verifyMs:span('written','inserted'),candidate:t.candidate,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
     startupMs:span('key','recording'),openPageMs:span('opened','pageReady'),recordMs:span(s.mic?'key':'recording','stopKey'),
     ...(s.mic?{bufferedMic:true,drainMs:span('stopKey','finishClick')}:{}),
     startClickMs:span('key','startClick'),firstTextMs:span('finishClick','firstText'),
@@ -228,6 +243,32 @@ async function rememberBackend(tabId,documentId){
   if(!tabId || !documentId || closeRequested)return;
   if((await chrome.storage.session.get('backendTabId')).backendTabId!==tabId)return;
   await chrome.storage.local.set({idleBackend:{tabId,documentId,owned:ownedBackendTabs.has(tabId)}});
+  await rememberOwned(tabId,documentId);
+}
+// Keep only the identities of recent, extension-created documents. A URL alone
+// never authorizes us to repurpose a personal ChatGPT tab.
+async function rememberOwned(tabId,documentId){
+  if(!ownedBackendTabs.has(tabId) || !documentId || closeRequested)return;
+  const {dictationPages=[]}=await chrome.storage.local.get('dictationPages');
+  if(dictationPages[0]?.documentId===documentId)return;
+  await chrome.storage.local.set({dictationPages:[{tabId,documentId},
+    ...dictationPages.filter(p=>p.tabId!==tabId)].slice(0,5)});
+}
+async function findStandby(selectors,exclude){
+  const {dictationPages=[]}=await chrome.storage.local.get('dictationPages');
+  const {discardJob}=await chrome.storage.session.get('discardJob');
+  for(const {tabId,documentId} of dictationPages){
+    if(tabId===exclude || tabId===discardJob?.backendTabId)continue;
+    const tab=await chrome.tabs.get(tabId).catch(()=>null);
+    if(!tab || tab.active || tab.frozen || tab.discarded || tab.pendingUrl || tab.url!==CHATGPT_URL)continue;
+    const st=await page({backendTabId:tabId,documentId},'state',selectors).catch(()=>null);
+    if(st?.documentId!==documentId || st.visibility!=='hidden' || !idleEditor(st) || st.userEdits)continue;
+    return {tab,st};
+  }
+}
+async function bindOwned(tabId){
+  ownedBackendTabs.add(tabId);
+  await chrome.storage.session.set({backendTabId:tabId,ownedBackendId:tabId});
 }
 async function backendBinding(t){
   const {backendTabId,ownedBackendId}=await chrome.storage.session.get(['backendTabId','ownedBackendId']);
@@ -278,7 +319,7 @@ async function stopCapture(s){
     if(s.mic && !cancelRequested && await reloadStalledPage(s,selectors))return true;
     // The click can succeed AFTER the user cancelled or the startup timeout expired.
     await isolateBackend(s.backendTabId);
-    if(ownedBackendTabs.has(s.backendTabId) && st.userEdits===s.backendUserEdits && !st.text?.trim()){
+    if(st.visibility==='hidden' && ownedBackendTabs.has(s.backendTabId) && st.userEdits===s.backendUserEdits && !st.text?.trim()){
       await chrome.tabs.remove(s.backendTabId);
     }else{
       await page(s,'cancelLateStart',selectors);
@@ -304,14 +345,20 @@ async function abort(s,message){
     if(s.phase==='transcribing' && !s.backendClosed && !closeRequested){
       if(cancelled)await startDiscard(s);
       else {
+        if(s.partial && !s.t.stable && !s.t.candidate){
+          // The editor can contain a partial live transcript long before it is ready.
+          // A timeout must never silently turn that text into a final delivery.
+          await keepRecovered(s.partial,'candidate');
+          s.t.candidate=true;
+          message+=' 未确认文字已保留在浮窗右键菜单。';
+        }
         await isolateBackend(s.backendTabId);
         // Give a late result time to land. On the next explicit attempt we may
         // recycle this tab, but never reuse the document that accepted the audio.
-        if(s.mic && s.t.finishClick && !s.t.firstText && ownedBackendTabs.has(s.backendTabId)){
+        if(s.mic && s.t.finishClick && ownedBackendTabs.has(s.backendTabId)){
           await chrome.storage.session.set({emptyBackend:{backendTabId:s.backendTabId,
-            backendDocumentId:s.backendDocumentId,backendUserEdits:s.backendUserEdits}});
-        }
-        setTimeout(()=>closeUnusedPage(s.backendTabId,s.backendDocumentId,s.backendUserEdits),DISCARD_TIMEOUT_MS);
+            backendDocumentId:s.backendDocumentId,backendUserEdits:s.backendUserEdits,afterSubmit:true}});
+        }else setTimeout(()=>closeUnusedPage(s.backendTabId,s.backendDocumentId,s.backendUserEdits),DISCARD_TIMEOUT_MS);
       }
     }
     await toast(s,message,true);
@@ -486,7 +533,7 @@ async function bindDesktopEditor(desktopTarget,id){
     ref.desktopTabId=tab?.id;
     if(tab?.id && !desktopTarget.copyOnly){
       try{await captureEditor(ref,tab.id);}
-      catch{ref.editorIssue=tab.url?'editor':'access';}
+      catch(e){ref.editorIssue=!tab.url?'access':/焦点|输入文档/.test(e.message)?'focus':'editor';}
     }
   }
   return ref;
@@ -494,8 +541,8 @@ async function bindDesktopEditor(desktopTarget,id){
 
 function editorHint(s){
   if(s.targetDocumentId)return '已记住输入位置，可点击别处或切换标签页';
-  if(s.editorIssue==='access')return '无法访问本页，请保持焦点。可在扩展中开启本站后台回填';
-  if(s.desktopTabId && !s.copyOnly)return '未绑定输入框，请保持原标签和焦点';
+  if(s.editorIssue==='access')return '本站未授权，转写后请选好输入框按 F8';
+  if(s.desktopTabId && !s.copyOnly)return '未绑定输入框，转写后请选好输入框按 F8';
 }
 
 async function start(tab,desktopTarget,keyAt){
@@ -556,6 +603,16 @@ async function start(tab,desktopTarget,keyAt){
     await isolateBackend(backendTabId);
     backend=null;
   }
+  if(!backend){
+    const spare=await findStandby(config.selectors,backendTabId);
+    if(spare){
+      checkCancelled();
+      backend=spare.tab;
+      backendTabId=backend.id;
+      await bindOwned(backendTabId);
+      t.pageReason='standby';
+    }
+  }
   checkCancelled();
   t.pageReason??=backend?'reuse':'new';
   if(!backend){
@@ -606,17 +663,23 @@ async function start(tab,desktopTarget,keyAt){
         initial=await page(backendTabId,'state',config.selectors);
       }
     }
-    if(initial.text.trim()){
-      if(s.mic){
-        await isolateBackend(backendTabId);
-        throw Error('已保留听写页草稿，重试时使用新页。');
-      }
-      throw Error('专用听写页有草稿，已保留。按 F8 隔离原页，下次 F9 打开新页。');
-    }
   }
-  if(initial.retry){
+  if(initial.text.trim() || initial.retry){
+    t.pageBlocked=initial.retry?'retry':'draft';
+    const spare=await findStandby(config.selectors,backendTabId);
+    checkCancelled();
+    if(!spare){
+      // A new tab may restore the exact same draft. Keep this binding so repeated F9
+      // doesn't multiply tabs. The user can fix it via Open, or explicitly detach it.
+      if(initial.retry)throw Error('原页有未完成的转写，请右键打开专用页处理。');
+      throw Error('听写页有草稿，已保留。请右键打开专用页处理后重试。');
+    }
     await isolateBackend(backendTabId);
-    throw Error('原页有未完成的转写，已保留。');
+    s.backendTabId=backendTabId=spare.tab.id;
+    initial=spare.st;
+    t.pageReason='standby';
+    await bindOwned(backendTabId);
+    await chrome.tabs.update(backendTabId,{autoDiscardable:false});
   }
   if(!initial.start || initial.finish || initial.cancel)throw Error('听写页不是空闲状态，或按钮未识别。请查看面板诊断。');
   if(cancelRequested)throw Error('听写已取消。');
@@ -626,9 +689,9 @@ async function start(tab,desktopTarget,keyAt){
   try{
     await beginRecording(s,config);
   }catch(e){
-    if(e.message!==START_TIMEOUT || !s.mic || !s.desktopId)throw e;
+    if(!s.mic || !s.desktopId || (e.message!==START_TIMEOUT && !e.message.startsWith('网页看不到临时麦克风')))throw e;
     checkCancelled();
-    s.t.micState=await routeMic(s,'status').catch(()=>'unknown');
+    s.t.micState=e.message===START_TIMEOUT?await routeMic(s,'status').catch(()=>'unknown'):'device-error';
     if(s.t.micState==='denied')throw Error('ChatGPT 麦克风权限被拒绝，请允许后重试。');
     // No audio has been handed to Chrome yet. A fresh document invalidates the
     // old click and its delayed microphone requests. Keep both the tab and editor.
@@ -638,6 +701,13 @@ async function start(tab,desktopTarget,keyAt){
     await networkNotice(s,'听写页未响应，已保留录音，正在原页重新接入…');
     const old=s.backendDocumentId;
     delete s.backendDocumentId;
+    if(['opened','device-error','requested'].includes(s.t.micState)){
+      const output=await nativeRequest({type:'renew-audio',sessionId:s.desktopId,mic:s.mic});
+      checkCancelled();
+      if(!output.ok)throw Error('临时麦克风重连失败，已保留录音。');
+      s.mic=output.mic;
+      s.t.renewedMic=true;
+    }
     const fresh=await waitForBackend(s,config.selectors,deadline,old);
     checkCancelled();
     if(!idleEditor(fresh))throw Error('重新连接后听写页有未完成的内容，已保留。');
@@ -654,7 +724,10 @@ function idleEditor(st){
 async function reloadIdleTab(s,selectors){
   const id=s.backendTabId;
   const st=await page(s,'state',selectors).catch(()=>null);
-  if(!idleEditor(st) || st.userEdits!==s.backendUserEdits || st.visibility!=='hidden')return false;
+  // A stalled post-submit page can have no buttons at all. It is safe to replace
+  // only an owned, unchanged, empty, hidden document on the next explicit request.
+  const blankStall=s.afterSubmit && st?.text?.trim()==='' && !st.finish && !st.cancel && !st.retry;
+  if((!idleEditor(st) && !blankStall) || st.userEdits!==s.backendUserEdits || st.visibility!=='hidden')return false;
   const tab=await chrome.tabs.get(id).catch(()=>null);
   if(!tab || tab.active || tab.pendingUrl || !onChatGPT(tab.url) || new URL(tab.url).pathname!=='/')return false;
   if(s.mic)await routeMic(s,'abort').catch(()=>{});
@@ -672,14 +745,19 @@ async function reloadStalledPage(s,selectors){
 async function beginRecording(s,config){
   checkCancelled();
   if(s.mic){
-    const until=Date.now()+1500;
-    while(!await Promise.race([routeMic(s,'prepare',until),pause(1500),cancelSignal])){
+    const discovery=s.t.startRecovery?4000:2000;
+    const until=Date.now()+discovery;
+    while(!await Promise.race([routeMic(s,'prepare',until),pause(discovery),cancelSignal])){
       checkCancelled();
       if(Date.now()>=until)throw Error('网页看不到临时麦克风。请检查听写页麦克风授权，或右键关闭“按下即录”。');
       await pause(50);
     }
   }
   checkCancelled();
+  // Do not let a lost binding make an unfinished document eligible as a spare.
+  const {dictationPages=[]}=await chrome.storage.local.get('dictationPages');
+  if(dictationPages.some(p=>p.tabId===s.backendTabId))
+    await chrome.storage.local.set({dictationPages:dictationPages.filter(p=>p.tabId!==s.backendTabId)});
   await chrome.storage.local.remove('idleBackend');
   checkCancelled();
   s.clickedStart=true;
@@ -761,14 +839,18 @@ async function finish(s,keyAt,reason){
   const empty='网页未返回文字。'+(hint || '请检查原听写页和麦克风，下次 F9 将换页重试。');
   // Hidden pages can defer a pending update even after the button looks idle.
   const emptyGrace=['ok','quiet','hot'].includes(input?.issue)?3000:EMPTY_MS;
-  let deadline=Date.now()+90000;
+  let deadline=Date.now()+TRANSCRIBE_TIMEOUT_MS;
   // Page states after stopping, for the timing log: [ms, start, finish, cancel, text length].
   const trace=s.t.trace=[];let last='';
   // An empty idle page does not tell us whether the microphone or the service failed.
   let emptySince=0,lastText,lastTextChangedAt=Date.now();
   const nothing=st=>st.start && !st.finish && !st.cancel && !(st.text || '').trim();
   const traced=st=>{
-    if(st.userEdits!==s.backendUserEdits)throw Error('原听写页已被编辑，已保留草稿，未自动粘贴。');
+    if(st.userEdits!==s.backendUserEdits){
+      delete s.partial;
+      throw Error('原听写页已被编辑，已保留草稿，未自动粘贴。');
+    }
+    if(st.text?.trim())s.partial=st.text;
     if(st.text?.trim() && !s.t.firstText){
       mark(s,'firstText');
       if(!st.start && !cancelRequested){
@@ -778,11 +860,11 @@ async function finish(s,keyAt,reason){
     if(st.text!==lastText){lastText=st.text;lastTextChangedAt=Date.now();}
     const sig=signature(st);if(sig!==last && trace.length<12){last=sig;trace.push([Date.now()-s.t.finishClick,+st.start,+st.finish,+st.cancel,(st.text || '').length]);}
     emptySince=nothing(st)?emptySince || Date.now():0;
-    return ready(st) || (!st.text?.trim() && (navigator.onLine===false || (!st.finish && st.retry))) ||
+    return ready(st) || navigator.onLine===false || (!st.finish && st.retry) ||
       (emptySince && Date.now()-emptySince>=emptyGrace);
   };
   const networkDeadline=Date.now()+NETWORK_WAIT_MS;
-  let st=await waitFor(s,selectors,traced,90000,timeout);
+  let st=await waitFor(s,selectors,traced,TRANSCRIBE_TIMEOUT_MS,timeout);
   // Only the same document may retry its own failed transcription. Never send a
   // second recording automatically if the server's response is ambiguous.
   while(!ready(st)){
@@ -791,11 +873,12 @@ async function finish(s,keyAt,reason){
       await waitOnline(s,networkDeadline);
       await networkNotice(s,'网络已恢复，等待网页返回文字…');
       emptySince=0;
-      deadline=Date.now()+90000;
-      st=await waitFor(s,selectors,traced,90000,timeout);
+      deadline=Date.now()+TRANSCRIBE_TIMEOUT_MS;
+      st=await waitFor(s,selectors,traced,TRANSCRIBE_TIMEOUT_MS,timeout);
       continue;
     }
-    if(!st.retry || s.t.firstText)throw Error(empty);
+    if(st.retry && s.t.firstText)throw Error('听写页同时有文字和重试提示，请核对结果。');
+    if(!st.retry)throw Error(empty);
     const attempt=(s.t.webRetries || 0)+1;
     if(attempt>3 || Date.now()>=networkDeadline)throw Error('听写页重试后仍未成功，请检查网络。');
     await networkNotice(s,'转写失败，正在原页重试（'+attempt+'/3）…');
@@ -808,8 +891,8 @@ async function finish(s,keyAt,reason){
       await networkNotice(s,'正在等待网页返回文字…');
     }
     emptySince=0;
-    deadline=Date.now()+90000;
-    st=await waitFor(s,selectors,traced,90000,timeout);
+    deadline=Date.now()+TRANSCRIBE_TIMEOUT_MS;
+    st=await waitFor(s,selectors,traced,TRANSCRIBE_TIMEOUT_MS,timeout);
   }
   mark(s,'text');
   let readySince=Date.now();
@@ -845,6 +928,7 @@ async function finish(s,keyAt,reason){
   try{
     if(s.sink==='desktop'){
       const web=!!s.targetDocumentId;
+      s.t.delivery=web?'web-requested':s.desktopTarget.nativeEditor?'desktop-unverified':'unbound';
       const sameTab=!s.desktopTabId || await chrome.tabs.get(s.desktopTabId).then(tab=>tab.active,()=>false);
       checkCancelled();
       // Native still decides cancellation and copy-only mode. Never paste into the new tab.
@@ -856,10 +940,11 @@ async function finish(s,keyAt,reason){
       else if(inserted.copied){outcome='copied';status='已复制到剪贴板。';}
       else if(inserted.desktopBound){
         s.desktopBound=true;
+        s.t.delivery='desktop-verified';
         status='已填入原输入框。';
       }else if(web){
         try{
-          await target(s,'insert',s.id,transcript);
+          await insertVerified(s,transcript);
           status='已填入原网页。';
         }catch(e){
           try{nativePort?.postMessage({type:'retain',sessionId:s.desktopId,text:transcript});}catch{}
@@ -869,7 +954,7 @@ async function finish(s,keyAt,reason){
     }else{
       checkCancelled();
       s.inserting=true;
-      await target(s,'insert',s.id,transcript);
+      await insertVerified(s,transcript);
     }
     if(outcome!=='cancelled')mark(s,'inserted');
     await toast(s,status,false,3000);
@@ -914,9 +999,9 @@ async function openBackend(){
   let tab=backendTabId?await chrome.tabs.get(backendTabId).catch(()=>null):null;
   if(!tab || !(onChatGPT(tab.url) || onChatGPT(tab.pendingUrl))){
     if(busy)return {ok:false,error:'正在连接听写页。'};
-    tab=await chrome.tabs.create({url:CHATGPT_URL,active:true});
-    ownedBackendTabs.add(tab.id);
-    await chrome.storage.session.set({backendTabId:tab.id,ownedBackendId:tab.id});
+    const spare=await findStandby((await settings()).selectors,backendTabId);
+    tab=spare?.tab || await chrome.tabs.create({url:CHATGPT_URL,active:true});
+    await bindOwned(tab.id);
     await chrome.storage.local.set({backendInitialized:true});
   }
   await chrome.tabs.update(tab.id,{active:true});
@@ -975,7 +1060,7 @@ async function run(action,tab,desktopTarget,keyAt=Date.now(),reason){
     if(action==='finish-mic' && (!s?.mic || s.mic!==desktopTarget?.finishMic || s.phase!=='recording'))return {ok:false};
     if(s?.phase==='recording'){
       if(action==='finish-mic')Object.assign(s.t,{firstAudioMs:desktopTarget.firstAudioMs,
-        backlogMs:desktopTarget.backlogMs,inputAudio:desktopTarget.inputAudio});
+        backlogMs:desktopTarget.backlogMs,inputAudio:desktopTarget.inputAudio,audioDurationMs:desktopTarget.audioDurationMs});
       await finish(s,keyAt,reason);
     }
     else if(s)throw Error('上次任务尚未完成，请点击取消，再重新开始。');
@@ -1020,7 +1105,7 @@ async function sleepDictation(){
       await retire();
       const remaining=await session();if(remaining)await cleanup(remaining);
       await chrome.storage.session.remove(['backendTabId','ownedBackendId','emptyBackend']);
-      await chrome.storage.local.remove('idleBackend');
+      await chrome.storage.local.remove(['idleBackend','dictationPages']);
       await badge('');
       await publishStatus('sleeping','听写已关闭，按 F9 重新打开。');
       return {ok:true};

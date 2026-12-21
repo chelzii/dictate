@@ -20,7 +20,8 @@ globalThis.deliveries=[];
 globalThis.__mockDesktop=()=>{
   clearTimeout(reconnectTimer);
   nativePort={postMessage(m){
-    if(m.type==='replay-audio'){
+    if(m.type==='replay-audio' || m.type==='renew-audio'){
+      if(m.type==='renew-audio')globalThis.renewed=(globalThis.renewed||0)+1;
       const p=nativePending.get(m.requestId);
       clearTimeout(p.timeout);
       nativePending.delete(m.requestId);
@@ -37,7 +38,10 @@ globalThis.__mockDesktop=()=>{
     }
   }};
 };`;
-await writeFile(join(extension,'background/index.js'),await readFile(join(extension,'background/index.js'),'utf8')+'\n'+testHooks);
+// Shorten the stalled-page deadline only in the two timeout fixtures.
+const background=await readFile(join(extension,'background/index.js'),'utf8');
+await writeFile(join(extension,'background/index.js'),background.replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+'\n'+testHooks+
+  '\nglobalThis.setDeadline=ms=>TRANSCRIBE_TIMEOUT_MS=ms;');
 const mock=`<!doctype html><meta charset="utf-8"><form><div role="textbox" contenteditable="true" data-composer-markdown><p><br></p></div><button type="button" id="start" aria-label="听写"></button><button type="button" id="finish" aria-label="停止听写" hidden></button><button type="button" id="cancel" aria-label="取消听写" hidden></button><button type="button" id="transcribeSend" aria-label="转录并发送" hidden></button></form><button type="button" id="send" aria-label="Send prompt">Send</button><script>
 window.sent=0;window.recorded=0;window.lastTrusted=false;window.stream=null;
 const start=document.querySelector('#start'),finish=document.querySelector('#finish'),cancel=document.querySelector('#cancel');
@@ -392,6 +396,16 @@ await work('__mockDesktop()');
 await back("window.realStart=start.onclick;window.realFinish=finish.onclick;window.ed=document.querySelector('[data-composer-markdown]')");
 await resetBackend();
 await back("ed.textContent='私人草稿'");
+const beforeSpare=await work("chrome.tabs.query({url:'https://chatgpt.com/*'}).then(t=>t.length)");
+assert((await desktop()).ok);
+assert.notEqual((await state()).backendTabId,backendId);
+assert.equal(await work("chrome.tabs.query({url:'https://chatgpt.com/*'}).then(t=>t.length)"),beforeSpare);
+await invoke('cancel');
+assert.equal(await backendText(),'私人草稿');
+console.log('PASS dirty binding uses a known spare instead of opening a new page');
+await work("chrome.storage.local.remove(['dictationPages','idleBackend'])");
+await resetBackend();
+await back("ed.textContent='私人草稿'");
 assert.equal((await desktop()).ok,false);
 assert.equal(await backendText(),'私人草稿');
 await invoke('cancel');
@@ -585,6 +599,18 @@ await back('window.lateMs=2050');
 assert((await endWithLevel('quiet')).ok);
 assert.equal(await work('deliveries.at(-1).text'),'今天的工作已经完成。');
 console.log('PASS low volume explains empty results without rejecting a valid transcript');
+
+await resetBackend();
+await front("area.addEventListener('input',()=>setTimeout(()=>area.value='',100),{once:true})");
+assert((await desktop()).ok);
+assert((await state()).dictationSession.targetDocumentId);
+await front("area.blur()");
+await desktop();
+assert.equal(await front('area.value'),'');
+assert.equal((await state()).lastTiming.delivery,'web-not-retained');
+assert.equal((await state()).lastTiming.outcome,'error');
+assert.equal(await work('deliveries.at(-1).type'),'retain');
+console.log('PASS late application rollback retains the result instead of reporting successful delivery');
 
 // Stop while device discovery is awaiting Chrome. The stale callback cannot install a route.
 await resetBackend();
@@ -781,6 +807,16 @@ console.log('PASS stalled microphone startup recovers once in-place with the ori
 await rememberControls();
 await resetBackend();
 await work(`chrome.storage.session.set({ownedBackendId:${backendId}})`);
+await work("chrome.storage.local.remove(['dictationPages','idleBackend'])");
+await back("ed.textContent='保留草稿'");
+for(let i=0;i<3;i++){
+  assert.match((await sessionStart()).error,/草稿/);
+  assert.equal((await state()).backendTabId,backendId);
+  assert.equal(await numberOfBackends(),totalTabs);
+}
+assert.equal(await backendText(),'保留草稿');
+console.log('PASS three starts with a draft preserve both the draft and the original tab count');
+await resetBackend();
 await back("renderMode='noResult'");
 assert((await sessionStart()).ok);
 assert.match((await sessionEnd()).error,/未返回文字/);
@@ -796,6 +832,52 @@ assert.equal(await numberOfBackends(),totalTabs);
 assert.equal(await back('sent'),0);
 console.log('PASS explicit retry after empty result reuses the tab but replaces the old document');
 await rememberControls();
+
+await resetBackend();
+await work('setDeadline(900)');
+await back("finish.onclick=()=>{stop();start.hidden=true;ed.textContent='半'.repeat(86)}");
+const deliveryCount=await work('deliveries.length');
+assert((await sessionStart()).ok);
+assert.match((await sessionEnd()).error,/转写等待超时/);
+assert.equal((await state()).lastTiming.candidate,true);
+assert.equal(await work("deliveries.length"),deliveryCount+1);
+assert.deepEqual(await work("deliveries.map(m=>[m.type,m.tag,m.text.length]).at(-1)"),['history','candidate',86]);
+assert.equal((await state()).recoveredResults[0].tag,'candidate');
+assert.equal(await front('area.value'),'');
+assert.equal((await backendText()).length,86);
+console.log('PASS timeout retains 86 unconfirmed characters for review without inserting them');
+
+await back("ed.textContent='';start.hidden=false");
+await prepareArea();
+assert((await sessionStart()).ok);
+await back("finish.onclick=()=>{stop();start.hidden=true}");
+assert.match((await sessionEnd()).error,/转写等待超时/);
+await work('setDeadline(90000)');
+assert((await sessionStart()).ok);
+assert((await sessionEnd()).ok);
+assert.equal((await state()).lastTiming.pageReason,'recycle');
+assert.equal(await numberOfBackends(),totalTabs);
+console.log('PASS stalled blank page without any controls is reconnected in the same tab');
+await rememberControls();
+
+await resetBackend();
+await back("start.onclick=async()=>{window.hung=await navigator.mediaDevices.getUserMedia({audio:true})}");
+assert((await sessionStart()).ok);
+assert.equal(await work('renewed'),1);
+assert((await sessionEnd()).ok);
+assert.equal((await state()).lastTiming.renewedMic,true);
+assert.equal(await numberOfBackends(),totalTabs);
+console.log('PASS stalled startup after opening audio requests a replacement virtual source in the same tab');
+await rememberControls();
+await resetBackend();
+await work("chrome.storage.session.remove(['backendTabId','ownedBackendId']);chrome.storage.local.remove('idleBackend')");
+await pause(80);
+assert((await sessionStart()).ok);
+assert((await sessionEnd()).ok);
+assert.equal((await state()).lastTiming.pageReason,'standby');
+assert.equal((await state()).backendTabId,backendId);
+assert.equal(await numberOfBackends(),totalTabs);
+console.log('PASS lost binding finds the previously verified idle document without opening a new tab');
 
 await resetBackend();
 assert((await desktop()).ok);

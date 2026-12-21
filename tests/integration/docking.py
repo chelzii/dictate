@@ -62,6 +62,19 @@ def check(screen, cache):
         time.sleep(.35)
 
     def verify(side, folded):
+        # The GTK state changes before X11 finishes resizing and positioning the window.
+        # Check focus throughout the transition, then assert the final geometry.
+        deadline = time.monotonic() + 2
+        while True:
+            assert d.get_input_focus().focus.id == target.id
+            try:
+                return verify_geometry(side, folded)
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.025)
+
+    def verify_geometry(side, folded):
         state = json.loads(hud.read_text())
         g = win.get_geometry()
         assert state['edge'] == side and state['folded'] == folded, state
@@ -73,7 +86,6 @@ def check(screen, cache):
             assert (g.width, g.height) == ((12, 52) if side in ('left', 'right') else (52, 12)), g
         else:
             assert g.width >= 236, g
-        assert d.get_input_focus().focus.id == target.id
         return g.x, g.y
 
     # Activate the actual GTK menu entries by id without relying on theme pixel sizes.

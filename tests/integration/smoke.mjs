@@ -28,6 +28,7 @@ globalThis.__mockDesktop=()=>{
       p.resolve({ok:true,mic:globalThis.testReplayLabel});
       return;
     }
+    if(m.type==='preview'){globalThis.testPreview={id:m.sessionId,length:m.text.length};return;}
     if(!['insert','history','retain'].includes(m.type))return;
     deliveries.push(m);
     if(m.type==='insert'){
@@ -41,7 +42,7 @@ globalThis.__mockDesktop=()=>{
 // Shorten the stalled-page deadline only in the two timeout fixtures.
 const laneFile=join(extension,'background/lane.js');
 const laneCode=await readFile(laneFile,'utf8');
-await writeFile(laneFile,laneCode.replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+
+await writeFile(laneFile,laneCode.replace('const PREVIEW_MS=8000;', 'const PREVIEW_MS=200;').replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+
   '\nglobalThis.setDeadline=ms=>TRANSCRIBE_TIMEOUT_MS=ms;');
 const background=await readFile(join(extension,'background/index.js'),'utf8');
 await writeFile(join(extension,'background/index.js'),background+'\n'+testHooks);
@@ -546,6 +547,7 @@ assert((await desktop()).ok);
 await evaluate(foreground.cdp,"area.value='后续手改'");
 await switchWhileWaiting();
 assert.equal(await evaluate(foreground.cdp,'area.value'),'后续手改');
+assert.match((await state()).lastStatus,/原输入框内容已改变/);
 assert.equal(await work("deliveries.at(-1).type"),'retain');
 assert.equal((await state()).lastTiming.outcome,'error');
 await resetBackend();
@@ -554,6 +556,7 @@ await evaluate(foreground.cdp,"history.pushState({},'', '/other-thread')");
 await switchWhileWaiting();
 assert.equal(await evaluate(foreground.cdp,'area.value'),'');
 assert.equal(await work("deliveries.at(-1).type"),'retain');
+assert.match((await state()).lastStatus,/原网页地址已改变/);
 console.log('PASS background edits and same-document navigation retain F8 without unwanted insertion');
 
 await resetBackend();
@@ -845,6 +848,18 @@ console.log('PASS explicit retry after empty result reuses the tab but replaces 
 await rememberControls();
 
 await resetBackend();
+await work("globalThis.testPreview=null");
+await back("finish.onclick=()=>{stop();start.hidden=true;ed.textContent='甲'.repeat(307)}");
+assert((await sessionStart()).ok);
+const waitingForFinal=sessionEnd();
+for(let i=0;i<120 && !(await work("testPreview"));i++)await pause(25);
+assert.deepEqual(await work("testPreview"),{id:'offline-stop',length:307});
+assert.equal(await front('area.value'),'');
+await back("ed.textContent+='乙'.repeat(139);start.hidden=false");
+assert((await waitingForFinal).ok);
+assert.equal(await front('area.value'),'甲'.repeat(307)+'乙'.repeat(139));
+console.log('PASS stalled live text is available for review before timeout and only the confirmed result is inserted');
+await resetBackend();
 await work('setDeadline(900)');
 await back("finish.onclick=()=>{stop();start.hidden=true;ed.textContent='半'.repeat(86)}");
 const deliveryCount=await work('deliveries.length');
@@ -893,6 +908,9 @@ console.log('PASS lost binding finds the previously verified idle document witho
 // Real extension, two separately controlled dictation documents and one shared
 // native port. The synthetic audio device may be opened by both documents.
 await resetBackend();
+const queuePanel=await tab('chrome-extension://'+extensionId+'/popup/popup.html');
+const onPanel=expression=>evaluate(queuePanel.cdp,expression);
+await prepareArea();
 await work("__queue.graceMs=2000");
 // The extension itself must create a hidden spare. Intercept its document
 // with the same local fixture as all other extension-created tabs.
@@ -914,13 +932,24 @@ const jobWait=async expression=>{
 const started=(id,lane=1)=>jobWait(`chrome.storage.session.get(null).then(s=>{const x=s['${lane===1?'':'spare.'}dictationSession'];return x?.id==='${id}'&&x.phase==='recording'})`);
 const captured=id=>jobWait(`!!__queue.jobs.get('${id}')?.ref?.targetDocumentId`);
 const emptyQueue=()=>jobWait('__queue.jobs.size===0');
-const holdResult="finish.onclick=()=>{stop();start.hidden=true;window.complete=text=>{ed.textContent=text;start.hidden=false}}";
+const holdResult="finish.onclick=()=>{stop();start.hidden=true;window.complete=text=>{ed.textContent=text;start.hidden=false;delete window.complete}}";
+// Signal only after this turn's stop click. A fixed sleep can race Chrome on CI.
+const deliverHeld=async (evaluatePage,text)=>{
+  for(let i=0;i<200;i++){
+    if(await evaluatePage("typeof window.complete==='function'")){
+      await evaluatePage("complete("+JSON.stringify(text)+")");
+      return;
+    }
+    await pause(20);
+  }
+  throw Error("Test page did not receive a stop click");
+};
 await back(holdResult);
 assert((await schedule('quick1')).ok);await started('quick1');
 await front("target.value='';target.focus()");
 assert((await schedule('quick2')).ok);await captured('quick2');
 const quickDone=stopJob('quick1');
-await pause(100);await back("complete('短句')");
+await deliverHeld(back,'短句');
 assert((await quickDone).ok);
 await started('quick2');
 assert.equal(await numberOfBackends(),totalTabs);
@@ -941,16 +970,23 @@ await front("editable.innerHTML='';editable.focus();getSelection().collapse(edit
 assert((await schedule('three')).ok);await captured('three');
 await front("area.focus()");
 assert((await schedule('drop')).ok);await captured('drop');
+const summary=await onPanel("refresh().then(()=>[cancelId,$('status').textContent])");
+assert.equal(summary[0],'drop');
+assert.match(summary[1],/2 段处理中.*2 段排队中/);
 assert((await cancelJob('drop')).ok);
+await onPanel("$('cancel').click()");
+for(let i=0;i<100 && await onPanel("$('cancel').disabled");i++)await pause(20);
+assert.match(await onPanel("$('status').textContent"),/未取消其他听写/);
+console.log('PASS popup reports both pages and stale cancellation does not cancel the next task');
 assert.equal(await work('__queue.jobs.size'),3);
-await secondary("complete('乙')");
+await deliverHeld(secondary,'乙');
 assert((await secondDone).ok);
 await started('three',2);
 assert.deepEqual(await front('[area.value,target.value]'),['','乙']);
 const thirdDone=stopJob('three');
-await pause(100);await secondary("complete('丙')");
+await deliverHeld(secondary,'丙');
 assert((await thirdDone).ok);
-await back("complete('甲')");
+await deliverHeld(back,'甲');
 assert((await firstDone).ok);
 await emptyQueue();
 assert.deepEqual(await front('[area.value,target.value,editable.textContent]'),['甲','乙','丙']);
@@ -964,12 +1000,12 @@ const previousDone=stopJob('same1');
 await pause(120);
 assert((await schedule('same2')).ok);await captured('same2');
 assert.equal(await work("__queue.jobs.get('same2').lane?.number || 0"),0);
-await back("complete('先')");
+await deliverHeld(back,'先');
 assert((await previousDone).ok);
 await started('same2');
 const nextDone=stopJob('same2');
 await pause(120);
-await back("complete('后')");
+await deliverHeld(back,'后');
 assert((await nextDone).ok);await emptyQueue();
 assert.equal(await front('area.value'),'先后');
 assert.equal(await secondary('sent'),0);
@@ -981,10 +1017,10 @@ const richDone=stopJob('rich1');
 await pause(120);
 assert((await schedule('rich2')).ok);await captured('rich2');
 await front("target.focus()");
-await back("complete('甲')");
+await deliverHeld(back,'甲');
 assert((await richDone).ok);await started('rich2');
 const appended=stopJob('rich2');
-await pause(120);await back("complete('乙')");
+await deliverHeld(back,'乙');
 assert((await appended).ok);await emptyQueue();
 assert.deepEqual(await front('[editable.textContent,document.activeElement===target]'),['甲乙',true]);
 console.log('PASS two overlapping dictations in an empty rich editor append without stealing focus');
@@ -999,14 +1035,48 @@ await jobWait("!__queue.jobs.has('cancel-me')");
 assert(await back("stream.active"));
 assert(!await secondary("stream.active"));
 const keptJob=stopJob('stay');
-await pause(120);await back("complete('保留')");
+await deliverHeld(back,'保留');
 assert((await keptJob).ok);await emptyQueue();
 assert.deepEqual(await front('[area.value,target.value]'),['保留','']);
 assert.equal(await numberOfBackends(),totalTabs+1);
 console.log('PASS cancelling an active spare stops only its own stream and cannot change the other target');
 
+// A page visited and edited after prewarming must not absorb the next task.
+await extra.call('Page.bringToFront');
+await secondary("ed.textContent='用户草稿'");
+await jobWait("!__queue.spare.warm");
+await prepareArea();
+assert((await schedule('occupied')).ok);await started('occupied');
+await front("target.value='';target.focus()");
+assert((await schedule('wait-for-main')).ok);await captured('wait-for-main');
+await jobWait("__queue.retryAfter>Date.now()");
+assert.equal(await work("__queue.jobs.get('wait-for-main').lane?.number || 0"),0);
+await work("__queue.spare.expire()");
+assert.equal(await secondary("ed.textContent"),'用户草稿');
+await cancelJob('occupied');await started('wait-for-main');
+await cancelJob('wait-for-main');await emptyQueue();
+assert.equal(await secondary("ed.textContent"),'用户草稿');
+console.log('PASS a visited spare with a draft preserves its content and the waiting job uses the primary');
+await secondary("ed.textContent=''");
+assert(await work("__queue.spare.prepare()"));
 await work('__queue.spare.expire()');
 assert.equal(await numberOfBackends(),totalTabs);
+// A spare already prepared during overlap replaces a closed primary.
+assert(await work("__queue.spare.prepare()"));
+const promoted=await work("__queue.spare.id()");
+const numberBeforePromotion=await numberOfBackends();
+await work("chrome.storage.session.remove(['backendTabId','ownedBackendId'])");
+await work("chrome.storage.local.remove(['idleBackend','dictationPages'])");
+await prepareArea();
+assert((await schedule('promote')).ok);await started('promote');
+assert.equal((await state()).backendTabId,promoted);
+assert.equal(await work("__queue.spare.id()"),null);
+await cancelJob('promote');await emptyQueue();
+await work("__queue.spare.expire()");
+assert.equal(await numberOfBackends(),numberBeforePromotion);
+await work("chrome.tabs.remove("+promoted+")");
+await work("chrome.storage.session.remove('ownedBackendId')");
+console.log('PASS missing primary adopts a verified spare once, without a new tab or stale expiry');
 await work('__queue.graceMs=2000');
 console.log('PASS clean hidden spare expires without closing the primary');
 

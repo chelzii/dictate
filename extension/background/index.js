@@ -9,6 +9,7 @@ const host={
   request:nativeRequest,
   ended:(lane,id)=>queue.ended(lane,id),
   spareId:()=>spare.id(),
+  takeSpare:()=>!queue.warming && spare.releaseIdle(),
   foreground:lane=>!queue.jobs.size || [...queue.jobs.keys()].at(-1)===lane.owner
 };
 const primary=createLane(1,host),spare=createLane(2,host);
@@ -78,7 +79,7 @@ chrome.commands.onCommand.addListener(async(command,tab)=>{
 });
 chrome.runtime.onMessage.addListener((message,sender,respond)=>{
   if(sender.id!==chrome.runtime.id)return;
-  if(sender.tab){
+  if(sender.tab && !sender.url?.startsWith(chrome.runtime.getURL(''))){
     if(message.type!=='cancel-target')return;
     (async()=>{
       const job=queue.jobs.get(message.token);
@@ -98,7 +99,13 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
     switch(message.type){
       case 'state': {
         const state=await chrome.storage.session.get(['backendTabId',SESSION_KEY,'lastStatus','lastResult','latestText','lastResultAt','lastTiming']);
-        return {ok:true,...state,lastResult:state.latestText??state.lastResult,...await settings(),commands:await chrome.commands.getAll(),nativeConnected:!!nativePort};
+        const jobs=[...queue.jobs.values()];
+        const latest=jobs.at(-1);
+        const task=state[SESSION_KEY];
+        return {ok:true,...state,lastResult:state.latestText??state.lastResult,
+          taskCount:jobs.length,waitingCount:jobs.filter(j=>!j.lane).length,
+          cancelId:latest?.id??task?.id,startedAt:latest?.keyAt??task?.startedAt,
+          ...await settings(),commands:await chrome.commands.getAll(),nativeConnected:!!nativePort};
       }
       case 'prepare': {
         if(queue.jobs.size || primary.busy() || await session())throw Error('请先结束或取消当前听写。');
@@ -118,7 +125,14 @@ chrome.runtime.onMessage.addListener((message,sender,respond)=>{
           await rememberBackend(tab.id,idle.documentId);
         return {ok:true};
       }
-      case 'cancel': return queue.jobs.size?queue.cancel([...queue.jobs.keys()].at(-1)):run('cancel');
+      case 'cancel': {
+        // Never interpret an outdated popup as a request to cancel another job.
+        const id=message.sessionId;
+        if(id && queue.jobs.has(id))return queue.cancel(id);
+        const task=await session();
+        if(queue.jobs.size || task?.id!==id || primary.busy())return {ok:true,changed:true};
+        return run('cancel',null,id?{sessionId:id}:undefined);
+      }
       case 'selectors': await chrome.storage.local.set({selectors:message.selectors});return {ok:true};
       case 'diagnose': {
         const {backendTabId}=await chrome.storage.session.get('backendTabId');

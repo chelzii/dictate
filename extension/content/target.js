@@ -47,7 +47,8 @@
     return {ok:true,editorKey:editors.get(saved.el)};
   }
   function validate(s) {
-    if (!s?.el.isConnected || s.url !== location.href) throw Error('原网页或输入框已改变，未自动插入。');
+    if (!s?.el.isConnected) throw Error('原输入框已被移除或替换，未自动插入。');
+    if (s.url !== location.href) throw Error('原网页地址已改变，未自动插入。');
     const el=s.el;
     if (el.disabled || el.readOnly || el.matches(':disabled') ||
         (s.kind==='value' ? el.type!==s.type : !el.isContentEditable))

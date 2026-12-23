@@ -130,6 +130,7 @@ class Capsule:
         self.clips = []
         self.tasks = []
         self.background = 0
+        self.full = self.blocked = self.can_start = False
         self.live_detail = ''      # from the daemon while a phase lasts (e.g. no sound)
         self.base_detail = ''      # came with the status, or the limit warning
         self.levels = [0.0] * BAR_COUNT
@@ -275,7 +276,6 @@ class Capsule:
         screen.connect('monitors-changed', lambda *_: GLib.idle_add(self.keep_on_screen))
         self.menu = Gtk.Menu()
         self.menu.get_style_context().add_class('dictate-menu')
-        self.build_menu()
 
     def build_menu(self):
         for child in self.menu.get_children():
@@ -532,10 +532,21 @@ class Capsule:
             tmp.replace(HUD_STATE)
             self.last_snapshot = data
 
+    def transcribing_hint(self):
+        resume = '<b>F9</b> 继续说   ' if self.can_start and not self.full else ''
+        self.hint.set_markup(resume + '<b>F8</b> 取消')
+
     def set_detail(self):
         text = self.live_detail or self.base_detail
-        if self.background and self.phase in ('recording', 'transcribing', 'starting'):
+        if self.phase == 'transcribing' and self.full:
+            text = '队列已满，本次未录音' if self.blocked else '队列已满，稍后可继续录音'
+        elif self.background and self.phase in ('recording', 'transcribing', 'starting'):
             text = f'后台 {self.background} 段' + (' · ' + text if text else '')
+        elif self.phase in ('idle', 'done', 'copied', 'cancelled') and not text:
+            if self.clips:
+                text = f'{len(self.clips)} 段录音待重试 · 右键查看'
+            elif self.phase == 'done' and any(h.get('tag') == 'pending' for h in self.history):
+                text = '另有文字待插入 · 右键查看'
         context = self.panel.get_style_context()
         if text != self.detail.get_text() or bool(text) != self.detail.get_visible():
             self.detail.set_text(text)
@@ -619,6 +630,8 @@ class Capsule:
             context.remove_class('input-warning')
             self.live_detail = ''
         self.phase = phase
+        self.blocked = bool(message.get('blocked'))
+        self.can_start = bool(message.get('canStart'))
         self.background = message.get('background', self.background)
         title, keys, linger = PHASES[phase]
         if phase == 'done' and status in ('已填入原网页。', '已填入原输入框。'):
@@ -645,14 +658,23 @@ class Capsule:
             self.hint.set_markup('<b>F8</b> 重新插入   点击复制')
         elif phase == 'error' and message.get('retryAudio'):
             linger = 0
-            self.fix = 'retry-audio'
-            self.click_audio_id = message.get('audioId')
-            self.hint.set_markup('点击或按 <b>F8</b> 重试')
-            message['detail'] = status + ' 录音已保留。右键可查看待处理录音。'
+            if self.fix == 'review-draft':
+                self.fix = 'open-backend'
+                self.hint.set_text('点击查看听写页')
+                message['detail'] = '录音已保留。请核对并处理听写页内容，再切回目标框按 F8'
+            elif self.fix == 'focus-target':
+                self.fix = None
+                self.hint.set_markup('切回目标框按 <b>F8</b>')
+                message['detail'] = '录音已保留，请先离开专用听写页'
+            else:
+                self.fix = 'retry-audio'
+                self.click_audio_id = message.get('audioId')
+                self.hint.set_markup('点击或按 <b>F8</b> 重试')
+                message['detail'] = status + ' 录音已保留。右键可查看待处理录音。'
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
-        elif phase == 'transcribing' and message.get('canStart'):
-            self.hint.set_markup('<b>F9</b> 继续说   <b>F8</b> 取消')
+        elif phase == 'transcribing':
+            self.transcribing_hint()
         elif changed or not recording:
             self.hint.set_markup('   '.join(f'<b>{k}</b> {GLib.markup_escape_text(t)}' for k, t in keys))
         if phase in BUSY:
@@ -707,10 +729,16 @@ class Capsule:
             self.clips = message.get('clips') or []
             self.tasks = message.get('tasks') or []
             self.background = message.get('background', 0)
-            self.set_detail()
+            self.full = bool(message.get('full'))
+            if not self.full:
+                self.blocked = False
+            if self.phase == 'transcribing':
+                self.transcribing_hint()
             self.history = message.get('history') or []
             self.settings = settings
-            self.build_menu()
+            # Build a stable snapshot on right-click. Updates cannot move a row
+            # under the pointer, and every action is rechecked by id in the daemon.
+            self.set_detail()
             if hide_changed and self.phase == 'idle':
                 self.update({'phase': 'idle'})
             self.snapshot()

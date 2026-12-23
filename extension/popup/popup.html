@@ -1,7 +1,7 @@
 <!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>dictate</title>
 <link rel="stylesheet" href="style.css"><body class="popup">
 <h1>dictate</h1>
-<p>在输入框中按 <kbd>F9</kbd> 开始 / 结束；听写中按 <kbd>F8</kbd> 取消，失败后按浮窗提示用 <kbd>F8</kbd> 重试。</p>
+<p>在输入框按 <kbd>F9</kbd> 开始或停止录音。开启“按下即录”后，停录就能换到下一个输入框继续说。<kbd>F8</kbd> 取消当前段或按浮窗提示重试。</p>
 <div id="status" class="status">正在读取状态…</div>
 <p id="timing" class="hint"></p>
 <section id="backgroundAccess" hidden>
@@ -20,5 +20,5 @@
 <label>结束 / 确认听写按钮<input id="finishSelector" placeholder="留空使用自动识别"></label>
 <label>取消听写按钮<input id="cancelSelector" placeholder="留空使用自动识别"></label>
 <button id="saveSelectors" class="secondary">保存选择器</button></details>
-<p class="hint">支持后台回填的网页可以切到别的标签。请保留原网页、输入框和光标。桌面软件与未授权网站仍需保持焦点。转写使用你的 ChatGPT 网页听写权限。</p>
+<p class="hint">提示已记住输入位置后可切换窗口。请保留原输入框和会话。未绑定时，核对文字后选中目标框按 F8。转写使用你的 ChatGPT 网页听写权限。</p>
 <script src="popup.js"></script></body></html>

@@ -20,13 +20,13 @@ export class DictationQueue {
     // the currently focused field again when dequeuing.
     const job={id, dest, keyAt, queuedAt:Date.now()};
     this.jobs.set(id,job);
-    this.send({type:'scheduled',sessionId:id,queued:true});
     dest.binding=this.primary.bindDesktopEditor(dest,id);
     dest.binding.then(ref=>{
       if(!this.jobs.has(id))return;
       job.ref=ref;
       this.pump();
-    }).catch(()=>this.fail(job,'无法确认原输入框。'));
+      if(!job.lane)this.send({type:'scheduled',sessionId:id,queued:true,detail:this.primary.editorHint(ref)});
+    }).catch(()=>this.fail(job,'请先切回目标输入框，再按 F8 重试。','focus-target'));
     return {ok:true};
   }
 
@@ -72,7 +72,7 @@ export class DictationQueue {
     lane.owner=job.id;
     job.lane=lane;
     job.dest.queueMs=Date.now()-job.queuedAt;
-    this.send({type:'scheduled',sessionId:job.id,queued:false,lane:lane.number});
+    this.send({type:'scheduled',sessionId:job.id,queued:false,lane:lane.number,detail:lane.editorHint(job.ref)});
     job.start=lane.run('toggle',null,job.dest,job.keyAt);
     job.start.then(result=>{
       if(!result.ok && this.jobs.has(job.id))this.fail(job,result.error);
@@ -95,11 +95,11 @@ export class DictationQueue {
     return {ok:true};
   }
 
-  fail(job,error) {
+  fail(job,error,fix) {
     if(!this.jobs.delete(job.id))return;
     if(job.lane?.owner===job.id)job.lane.owner=null;
     job.dest.binding.then(ref=>this.primary.forget(ref)).catch(()=>{});
-    this.send({type:'status',sessionId:job.id,phase:error?'error':'cancelled',
+    this.send({type:'status',sessionId:job.id,phase:error?'error':'cancelled',fix,
                status:error||'听写已取消。',ok:!error});
     this.pump();
   }

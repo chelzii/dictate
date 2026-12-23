@@ -335,6 +335,62 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertEqual(d.audio_count(), 2)
         return d
 
+    def test_menu_deduplicates_updates_and_preserves_changes_and_panel_restart(self):
+        d = self.d
+        d.push_menu()
+        d.push_menu()
+        d.panel.send.assert_called_once()
+        d.settings['sounds'] = True
+        d.push_menu()
+        d.push_menu(force=True)
+        self.assertEqual(d.panel.send.call_count, 3)
+        self.assertFalse(d.panel.send.call_args_list[0].args[0]['settings']['sounds'])
+        self.assertTrue(d.panel.send.call_args.args[0]['settings']['sounds'])
+
+    @patch('dictate.daemon.set_clipboard')
+    def test_preview_is_copy_only_and_superseded_by_confirmed_text(self, copy):
+        d = self.start_pair()
+        d.on_bridge(dict(type='status', sessionId='a', phase='transcribing'))
+        d.on_bridge(dict(type='preview', sessionId='a', text='部分'))
+        self.assertEqual(len(d.history), 0)
+        self.assertEqual(len(d.background), 1)
+        item = next(d.menu_history())
+        self.assertEqual(item['tag'], 'candidate')
+        d.on_panel(dict(action='copy', id=item['id']))
+        copy.assert_called_once_with('部分')
+        self.assertFalse(d.current.pending_insert)
+        d.on_bridge(dict(type='insert', sessionId='a', text='部分及后文', web=True))
+        d.on_bridge(dict(type='status', sessionId='a', phase='done'))
+        d.on_bridge(dict(type='preview', sessionId='a', text='过期'))
+        self.assertEqual([h['text'] for h in d.menu_history()], ['部分及后文'])
+        self.assertEqual(d.current.session_id, 'b')
+
+    def test_waiting_task_progress_and_focus_warning_belong_only_to_current_capture(self):
+        d = self.start_pair()
+        d.on_bridge(dict(type='scheduled', sessionId='b', queued=True, detail='未绑定输入框'))
+        self.assertEqual(d.show.call_args.kwargs['detail'], '未绑定输入框')
+        d.on_key('toggle', 13)
+        self.assertIn('排队', d.show.call_args.kwargs['detail'])
+        d.show.reset_mock()
+        d.on_bridge(dict(type='scheduled', sessionId='a', queued=False))
+        d.show.assert_not_called()
+        d.on_bridge(dict(type='scheduled', sessionId='b', queued=False))
+        self.assertIn('等待听写页', d.show.call_args.kwargs['detail'])
+
+    def test_capacity_includes_waiting_buffers_and_failed_clips(self):
+        d = self.start_pair()
+        for i in range(3):
+            d.clips[str(i)] = (Mock(), {})
+        d.on_key('toggle', 13)
+        self.assertTrue(d.panel.send.call_args.args[0]['full'])
+        with patch.object(BufferedMic, 'open') as capture:
+            d.on_key('toggle', 14)
+            capture.assert_not_called()
+        self.assertTrue(d.show.call_args.kwargs['blocked'])
+        d.on_panel(dict(action='cancel-job',sessionId='a'))
+        self.assertFalse(d.panel.send.call_args.args[0]['full'])
+        self.assertEqual(d.audio_count(), 4)
+
     def test_older_audio_drains_while_new_capture_remains_in_foreground(self):
         d = self.start_pair()
         a, b = d.background['a'], d.current
@@ -366,6 +422,7 @@ class DesktopRegressionTests(unittest.TestCase):
         d = self.start_pair()
         d.drop_bridge()
         self.assertEqual(list(d.clips), ['a'])
+        d.clip_event.assert_called_with('retained', 'a', 'a')
         self.assertTrue(d.current.live.detached)
         self.assertIsNone(d.current.live.stop_at)
         d.on_key('toggle', 14)

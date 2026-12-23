@@ -7,6 +7,7 @@ const BUILD=crypto.randomUUID();
 // Keep 250 ms of text stability, counting time already observed before the idle button.
 const TRANSCRIBE_TIMEOUT_MS=90000;
 const STABLE_MS=250;
+const PREVIEW_MS=8000;
 const READY_STABLE_MS=80;
 // An empty editor is inconclusive. Do not reuse that document for another recording.
 const EMPTY_MS=1500;
@@ -48,6 +49,14 @@ export function createLane(number,host){
   let wakeCancel=()=>{};
   let cancelSignal=new Promise(()=>{});
   const ownedBackendTabs=new Set();
+  // Visiting or navigating the spare invalidates the last idle check. Leave
+  // work queued for the primary until the spare is safely hidden and empty.
+  if(number===2){
+    chrome.tabs.onActivated.addListener(({tabId})=>{if(tabId===warmTab)lane.warm=false;});
+    chrome.tabs.onUpdated.addListener((id,change)=>{
+      if(id===warmTab && (change.url || change.discarded || change.frozen))lane.warm=false;
+    });
+  }
   chrome.tabs.onRemoved.addListener(async id=>{
     ownedBackendTabs.delete(id);
     if(number===2 && id===warmTab)lane.warm=false;
@@ -250,10 +259,10 @@ export function createLane(number,host){
     return result;
   }
   // Recovered text goes to the panel's 最近转写 (and the session) so nothing is lost.
-  async function keepRecovered(text,tag){
+  async function keepRecovered(text,tag,sessionId){
     const {recoveredResults=[]}=await chrome.storage.session.get('recoveredResults');
     await chrome.storage.session.set({recoveredResults:[{text,tag,at:Date.now()},...recoveredResults].slice(0,10)});
-    try{host.port?.postMessage({type:'history',text,tag});}catch{}
+    try{host.port?.postMessage({type:'history',text,tag,sessionId});}catch{}
   }
   // Session storage is cleared on an extension reload. Keep only an idle page's
   // identifiers, never a URL, draft, recording or transcript. A tab id alone can
@@ -286,6 +295,8 @@ export function createLane(number,host){
       if(st?.documentId!==documentId || st.visibility!=='hidden' || !idleEditor(st) || st.userEdits)continue;
       return {tab,st};
     }
+    // A still-warm spare can replace a lost primary without opening a third tab.
+    return host.takeSpare();
   }
   async function bindOwned(tabId){
     ownedBackendTabs.add(tabId);
@@ -370,7 +381,7 @@ export function createLane(number,host){
           if(s.partial && !s.t.stable && !s.t.candidate){
             // The editor can contain a partial live transcript long before it is ready.
             // A timeout must never silently turn that text into a final delivery.
-            await keepRecovered(s.partial,'candidate');
+            await keepRecovered(s.partial,'candidate',s.desktopId);
             s.t.candidate=true;
             message+=' 未确认文字已保留在浮窗右键菜单。';
           }
@@ -392,6 +403,7 @@ export function createLane(number,host){
   // What a click on the error panel should do: problems inside the ChatGPT page are fixed
   // there; the text itself is always recoverable from the panel history.
   function fixFor(message){
+    if(number===1 && /听写页有草稿|原页有未完成的转写/.test(message))return 'review-draft';
     if(/未返回文字|原听写页|网页已变化/.test(message))return;
     if(/焦点|窗口|标签页|插入|本机/.test(message))return 'copy';
     if(/ChatGPT|听写页|草稿|按钮|麦克风|录音|登录|超时/.test(message))return 'open-backend';
@@ -565,13 +577,14 @@ export function createLane(number,host){
         catch(e){ref.editorIssue=!tab.url?'access':/焦点|输入文档/.test(e.message)?'focus':'editor';}
       }
     }
+    if(!ref.desktopTabId)ref.editorIssue='focus';
     return ref;
   }
 
   function editorHint(s){
     if(s.targetDocumentId)return '已记住输入位置，可点击别处或切换标签页';
     if(s.editorIssue==='access')return '本站未授权，转写后请选好输入框按 F8';
-    if(s.desktopTabId && !s.copyOnly)return '未绑定输入框，转写后请选好输入框按 F8';
+    if((s.editorIssue || s.desktopTabId) && !s.copyOnly)return '未绑定输入框，转写后请选好输入框按 F8';
   }
 
   async function start(tab,desktopTarget,keyAt){
@@ -878,7 +891,7 @@ export function createLane(number,host){
     // Page states after stopping, for the timing log: [ms, start, finish, cancel, text length].
     const trace=s.t.trace=[];let last='';
     // An empty idle page does not tell us whether the microphone or the service failed.
-    let emptySince=0,lastText,lastTextChangedAt=Date.now();
+    let emptySince=0,lastText,lastTextChangedAt=Date.now(),previewed=false;
     const nothing=st=>st.start && !st.finish && !st.cancel && !(st.text || '').trim();
     const traced=st=>{
       if(st.userEdits!==s.backendUserEdits){
@@ -892,7 +905,14 @@ export function createLane(number,host){
           try{host.port?.postMessage({type:'progress',sessionId:s.desktopId,detail:'已收到文字，正在整理…'});}catch{}
         }
       }
-      if(st.text!==lastText){lastText=st.text;lastTextChangedAt=Date.now();}
+      if(st.text!==lastText){lastText=st.text;lastTextChangedAt=Date.now();previewed=false;}
+      // The live draft can precede the final sentence. Let the user review it
+      // while still waiting for confirmation. It never enters the insert path.
+      if(!previewed && s.desktopId && st.text?.trim() && !st.start && !st.cancel && !st.finish &&
+         !st.retry && Date.now()-lastTextChangedAt>=PREVIEW_MS){
+        previewed=true;
+        try{host.port?.postMessage({type:'preview',sessionId:s.desktopId,text:st.text});}catch{}
+      }
       const sig=signature(st);if(sig!==last && trace.length<12){last=sig;trace.push([Date.now()-s.t.finishClick,+st.start,+st.finish,+st.cancel,(st.text || '').length]);}
       emptySince=nothing(st)?emptySince || Date.now():0;
       return ready(st) || navigator.onLine===false || (!st.finish && st.retry) ||
@@ -984,7 +1004,11 @@ export function createLane(number,host){
             status='已填入原网页。';
           }catch(e){
             try{host.port?.postMessage({type:'retain',sessionId:s.desktopId,text:transcript});}catch{}
-            throw Error('原网页或输入框已变化，未能确认填入。请核对后按 F8 重试。');
+            // Report only known reasons. An arbitrary page exception can include user data.
+            const reason=['原输入框已被移除或替换','原网页地址已改变','原输入框内容已改变',
+              '原输入框不可编辑','原编辑器选区已失效','原网页已刷新','网页未保留插入结果']
+              .find(prefix=>e.message?.startsWith(prefix));
+            throw Error((reason || '未能确认填入原输入框')+'。请核对后按 F8 重新插入文字。');
           }
         }
       }else{
@@ -1067,6 +1091,7 @@ export function createLane(number,host){
       if(action==='cancel' && !activeSession?.inserting && !cleaning){
         requestCancel();
         await publishStatus('cancelling','正在取消当前任务…');
+        return {ok:true};
       }
       return {ok:false,error:'当前任务正在处理中，请稍候。'};
     }
@@ -1152,7 +1177,7 @@ export function createLane(number,host){
     const {selectors}=await settings();
     let id=await backendBinding();
     let tab=id && await chrome.tabs.get(id).catch(()=>null);
-    if(tab && !onChatGPT(tab.url) && !onChatGPT(tab.pendingUrl))return false;
+    if(tab && (tab.active || tab.frozen || tab.discarded || (tab.pendingUrl || tab.url)!==CHATGPT_URL))return false;
     if(!tab){
       const {emptyBackend}=await state.get('emptyBackend');
       if(emptyBackend){
@@ -1182,8 +1207,10 @@ export function createLane(number,host){
     if(number===2)chrome.alarms.create('dictate-spare-idle',{delayInMinutes:5});
   }
 
-  async function expire(){
-    if(lane.owner || busy)return;
+  const expire=()=>releaseIdle(true);
+  // Promotion and expiry require the same exact, unmodified idle document.
+  async function releaseIdle(closeTab=false){
+    if(number!==2 || lane.owner || busy || host.closing)return;
     if(!lane.warm){
       // An alarm may have outlived the in-memory worker.
       warmTab=await backendBinding();
@@ -1193,11 +1220,22 @@ export function createLane(number,host){
     if(!idle?.owned || idle.tabId!==warmTab)return;
     const st=await page({backendTabId:warmTab,documentId:idle.documentId},'state',(await settings()).selectors).catch(()=>null);
     const tab=await chrome.tabs.get(idle.tabId).catch(()=>null);
-    if(!tab || tab.active || tab.pendingUrl || tab.url!==CHATGPT_URL || !idleEditor(st) || st.userEdits || st.visibility!=='hidden')return;
-    if(lane.owner || busy || warmTab!==idle.tabId)return;
+    if(!tab || tab.active || tab.frozen || tab.discarded || tab.pendingUrl || tab.url!==CHATGPT_URL ||
+       st?.documentId!==idle.documentId || !idleEditor(st) || st.userEdits || st.visibility!=='hidden')return;
+    if(lane.owner || busy || host.closing || warmTab!==idle.tabId)return;
+    busy=true;
     lane.warm=false;
-    await chrome.tabs.remove(tab.id).catch(()=>{});
-    await isolateBackend(tab.id);
+    try{
+      await chrome.alarms.clear('dictate-spare-idle');
+      await isolateBackend(tab.id);
+      ownedBackendTabs.delete(tab.id);
+      warmTab=null;
+      if(closeTab)await chrome.tabs.remove(tab.id).catch(()=>{});
+      else return {tab,st};
+    }finally{
+      busy=false;
+      host.ended(lane);
+    }
   }
 
   function disconnected(){
@@ -1213,9 +1251,9 @@ export function createLane(number,host){
     const s=await session();
     if(s?.phase==='recording' && alarm.name===watchdog(s.id))return autoFinish(s.id);
   });
-  const lane={number,run,session,bindDesktopEditor,backendBinding,rememberBackend,
+  const lane={number,run,session,bindDesktopEditor,editorHint,backendBinding,rememberBackend,
     settings,page,badge,publishStatus,openBackend,pendingDiscard,requestCancel,disconnected,
-    close,prepare,armExpiry,expire,warm:false,owner:null,id:()=>warmTab,busy:()=>busy,
+    close,prepare,armExpiry,expire,releaseIdle,warm:false,owner:null,id:()=>warmTab,busy:()=>busy,
     forget:ref=>target(ref,'forget',ref.id).catch(()=>{})};
   return lane;
 }

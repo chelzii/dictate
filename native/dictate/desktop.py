@@ -3,6 +3,8 @@
 Use the system Python for GI, just like the GTK overlay. A slow accessibility
 provider must not block the daemon from draining the microphone at key-down.
 """
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -13,6 +15,8 @@ from pathlib import Path
 class DesktopEditor:
     def __init__(self, pid, wechat):
         self.ready = None
+        self.pid = pid
+        self.updates = []
         self.proc = subprocess.Popen(
             ['/usr/bin/python3', '-m', 'dictate.desktop', str(pid), 'wechat' if wechat else 'desktop'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
@@ -54,13 +58,15 @@ class DesktopEditor:
         if self.ready is False:
             raise ValueError('未能确认原输入框。请选中目标后按 F8。')
         try:
-            result, _ = self.proc.communicate(text.encode(), timeout=2)
+            result, _ = self.proc.communicate(json.dumps([text,self.updates],ensure_ascii=False).encode(), timeout=2)
         except (OSError, subprocess.TimeoutExpired):
             result = b''
         if self.ready is None:
             result = result[1:]  # capture acknowledgement not consumed yet
-        if result != b'ok':
+        if not result.startswith(b'ok:'):
             raise ValueError('原输入框、内容或会话已变化，或无法确认写入。请核对后按 F8。')
+
+        return self.pid, result[3:].decode()
 
     def close(self):
         if self.proc.poll() is None:
@@ -151,6 +157,18 @@ class Snapshot:
             return conversation(self.frame, self.node)
         return self.frame.get_name(), self.node.get_name()
 
+    def selection_key(self):
+        # Ephemeral equality key only. No original text or recipient goes to the browser.
+        fields = [self.frame.path, self.node.path, self.context, self.original, self.start, self.end]
+        return hashlib.sha256(json.dumps(fields,ensure_ascii=False).encode()).hexdigest()
+
+    def advance(self, updates):
+        for before, inserted in updates:
+            if before == self.selection_key():
+                self.left += inserted
+                self.original = self.left + self.right
+                self.start = self.end = units(self.left, self.qt)
+
     def insert(self, text):
         node = self.node
         if self.identity() != self.context or Atspi.Text.get_text(node, 0, -1) != self.original:
@@ -206,6 +224,10 @@ if __name__ == '__main__':
     snapshot = bind(int(sys.argv[1]), sys.argv[2] == 'wechat')
     if snapshot:
         os.write(1, b'1')
-        value = sys.stdin.buffer.read().decode()
-        if value and snapshot.insert(value):
-            os.write(1, b'ok')
+        payload = sys.stdin.buffer.read()
+        if payload:
+            value, updates = json.loads(payload)
+            snapshot.advance(updates)
+            key = snapshot.selection_key()
+            if snapshot.insert(value):
+                os.write(1, b'ok:' + key.encode())

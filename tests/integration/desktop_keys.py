@@ -44,12 +44,12 @@ def probe(root, screen):
         d.on_x_events()
 
     def bound():
-        assert d.editor and select.select([d.editor.fileno()], [], [], 2)[0]
-        d.editor.read_ready()
-        assert d.editor.ready
+        assert d.current.editor and select.select([d.current.editor.fileno()], [], [], 2)[0]
+        d.current.editor.read_ready()
+        assert d.current.editor.ready
 
     def deliver(text, target):
-        d.on_bridge(dict(type='insert', target=target, text=text, sessionId=d.session_id))
+        d.on_bridge(dict(type='insert', target=target, text=text, sessionId=d.current.session_id))
         time.sleep(0.15)
     try:
         wins = []
@@ -71,7 +71,7 @@ def probe(root, screen):
             wins.append(w)
         a = focus(0)
         deliver('unbound', a)
-        assert not value(0) and d.pending_insert == 'unbound' and not d.send_bridge.call_args.args[0]['ok']
+        assert not value(0) and d.current.pending_insert == 'unbound' and not d.send_bridge.call_args.args[0]['ok']
         print('PASS missing binding retains the text even when the X11 focus id still matches')
         d.on_key('toggle')
         bound()
@@ -88,7 +88,7 @@ def probe(root, screen):
         d.on_status(dict(phase='cancelled'))
         event('cancel', False)
         time.sleep(0.15)
-        assert not value(1) and (not d.pending_insert)
+        assert not value(1) and (not d.current.pending_insert)
         print('PASS F8 intent stays cancelled when focus and result change before release')
         a = focus(0)
         d.on_key('toggle')
@@ -96,25 +96,31 @@ def probe(root, screen):
         event('toggle', True)
         d.on_status(dict(phase='transcribing'))
         deliver('-held-F9', a)
-        assert value(0) == 'baseline' and d.deferred
+        assert value(0) == 'baseline' and d.current.deferred
         event('toggle', False)
         time.sleep(0.2)
-        assert value(0) == 'baseline-held-F9' and (not d.deferred)
+        assert value(0) == 'baseline-held-F9' and (not d.current.deferred)
         assert d.send_bridge.call_args.args[0]['ok']
         print('PASS F9 stops on press and GTK receives exactly one paste after release')
+        d.on_status(dict(phase='done'))
+        # A different dictation could not bind an editor. A duplicate delivery of
+        # the previous session would correctly be rejected instead.
+        d.on_key('toggle')
+        d.release_editor()
+        d.on_status(dict(phase='transcribing'))
         focus(1)
         deliver('retry', a)
         d.on_status(dict(phase='error', fix='copy'))
-        assert d.pending_insert == 'retry'
+        assert d.current.pending_insert == 'retry'
         event('cancel', True)
         focus(0)
         event('cancel', False)
-        assert d.pending_insert == 'retry' and value(0) == 'baseline-held-F9'
+        assert d.current.pending_insert == 'retry' and value(0) == 'baseline-held-F9'
         focus(1)
         event('cancel', True)
         event('cancel', False)
         time.sleep(0.2)
-        assert not d.pending_insert and value(1) == 'retry'
+        assert not d.current.pending_insert and value(1) == 'retry'
         print('PASS F8 retry rechecks focus and consumes the pending result just once')
 
         a = focus(0)
@@ -141,9 +147,29 @@ def probe(root, screen):
         d.d.sync()
         time.sleep(.1)
         deliver('not-in-draft', b)
-        assert d.pending_insert == 'not-in-draft' and value(1) == 'retryz'
-        assert not d.send_bridge.call_args.args[0]['ok'] and d.editor is None
+        assert d.current.pending_insert == 'not-in-draft' and value(1) == 'retryz'
+        assert not d.send_bridge.call_args.args[0]['ok'] and d.current.editor is None
         print('PASS changes to the desktop draft prevent automatic overwrite and retain F8')
+
+        # Drive the real desktop control binding without opening any microphone.
+        # Both captures see exactly the same original draft and selection.
+        d.on_status(dict(phase='error'))
+        d.settings['instantMic'] = d.parallel = True
+        assert not d.supports_mic
+        d.on_key('toggle')
+        bound()
+        first = d.current
+        d.on_status(dict(phase='transcribing'))
+        d.on_key('toggle')
+        bound()
+        d.on_status(dict(phase='transcribing'))
+        a = focus(0)
+        d.on_bridge(dict(type='insert', sessionId=first.session_id, text='甲'))
+        d.on_bridge(dict(type='status', sessionId=first.session_id, phase='done'))
+        deliver('乙', b)
+        assert value(1) == 'retryz甲乙' and d.focus() == a
+        assert not d.background and not d.current.pending_insert
+        print('PASS two captures in one GTK editor append in order, preserving the other window focus')
     finally:
         d.shutdown()
         for p in ps:

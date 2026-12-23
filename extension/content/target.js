@@ -1,8 +1,9 @@
 (() => {
-  const BUILD='editing-5';
+  const BUILD='editing-6';
   if (globalThis.__backgroundDictationTarget?.build===BUILD) return;
   globalThis.__backgroundDictationTarget?.dispose?.();
   const snapshots = new Map();
+  const editors = new WeakMap();
   let statusNode,statusTimer;
   // Fallback progress bubble; background.js only uses it when the desktop panel is unavailable.
   function status(text, error = false, ttl = 0) {
@@ -41,7 +42,9 @@
       const range=new StaticRange({startContainer,startOffset,endContainer,endOffset});
       snapshots.set(token,{url:location.href,el:editor,kind:'editable',original:editor.innerHTML,range});
     }
-    return {ok:true};
+    const saved=snapshots.get(token);
+    if(!editors.has(saved.el))editors.set(saved.el,token);
+    return {ok:true,editorKey:editors.get(saved.el)};
   }
   function validate(s) {
     if (!s?.el.isConnected || s.url !== location.href) throw Error('原网页或输入框已改变，未自动插入。');
@@ -129,6 +132,7 @@
         ? s.el.value!==s.original.slice(0,s.start)+text+s.original.slice(s.end)
         : s.range.collapsed && s.el.innerHTML===s.original))
       throw Error('网页未保留插入内容，请检查原输入框。');
+    s.inserted=text;
     s.after = s.kind==='value' ? s.el.value : s.el.textContent;
     // Rich editors may store line breaks as elements, not text nodes.
     if (s.kind==='editable') {
@@ -141,7 +145,35 @@
     const s=snapshots.get(token);
     if (!s?.el.isConnected || location.href!==s.url || s.after===undefined) return false;
     const current=s.kind==='value' ? s.el.value : s.el.textContent;
-    return current===s.after;
+    if(current!==s.after)return false;
+    // Rebase later dictations only over a verified change we made ourselves.
+    // Never shift a user's overlapping selection or resurrect a replaced editor.
+    let seen=false;
+    for(const other of snapshots.values()){
+      if(other===s){seen=true;continue;}
+      if(!seen || other.el!==s.el || other.original!==s.original || other.url!==s.url)continue;
+      if(s.kind==='value'){
+        const delta=current.length-s.original.length;
+        if(other.start===s.start && other.end===s.end){
+          other.start=other.end=s.end+delta;
+        }else if(other.start>=s.end){
+          other.start+=delta;other.end+=delta;
+        }else if(other.end>s.start)continue;
+        other.original=current;
+      }else if(s.range.collapsed && other.range.collapsed &&
+          s.range.startContainer===other.range.startContainer && s.range.startOffset===other.range.startOffset){
+        const container=s.range.startContainer;
+        const inText=container.nodeType===Node.TEXT_NODE;
+        const node=inText?container:container.childNodes[s.range.startOffset];
+        const start=inText?s.range.startOffset:0;
+        const end=start+s.inserted.length;
+        if(node?.nodeType!==Node.TEXT_NODE || !s.el.contains(node) ||
+            node.data.slice(start,end)!==s.inserted || (!inText && node.length!==end))continue;
+        other.range=new StaticRange({startContainer:node,startOffset:end,endContainer:node,endOffset:end});
+        other.original=s.el.innerHTML;
+      }
+    }
+    return true;
   }
   const onKeyDown=event=>{
     if(event.key==='Escape' && event.isTrusted && snapshots.size){

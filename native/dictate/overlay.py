@@ -128,6 +128,8 @@ class Capsule:
         self.limit = 480
         self.fix = self.click_audio_id = None
         self.clips = []
+        self.tasks = []
+        self.background = 0
         self.live_detail = ''      # from the daemon while a phase lasts (e.g. no sound)
         self.base_detail = ''      # came with the status, or the limit warning
         self.levels = [0.0] * BAR_COUNT
@@ -299,6 +301,13 @@ class Capsule:
             parent.append(entry)
             return child
 
+        if self.tasks:
+            active = submenu_for(self.menu, f'正在处理（{len(self.tasks)}）')
+            for task in self.tasks:
+                button = Gtk.MenuItem(label=f"{task['at']}  {task['stage']}    取消这段")
+                button.set_sensitive(task['cancellable'])
+                button.connect('activate', lambda _, key=task['id']: send({'action': 'cancel-job', 'sessionId': key}))
+                active.append(button)
         if self.clips:
             recordings = submenu_for(self.menu, f'待处理录音（{len(self.clips)}）')
             for clip in self.clips:
@@ -516,7 +525,7 @@ class Capsule:
                 'shown': self.window.get_visible(), 'position': {'x': x, 'y': y}, 'draggable': True,
                 'edge': self.edge, 'folded': self.folded,
                 'timer': self.timer.get_text(), 'warning': self.panel.get_style_context().has_class('warning'),
-                'meter': [round(level, 2) for level in self.levels], 'history': len(self.history)}
+                'meter': [round(level, 2) for level in self.levels], 'history': len(self.history), 'background': self.background}
         if data != self.last_snapshot:
             tmp = HUD_STATE.with_suffix('.tmp')
             tmp.write_text(json.dumps(data, ensure_ascii=False))
@@ -525,6 +534,8 @@ class Capsule:
 
     def set_detail(self):
         text = self.live_detail or self.base_detail
+        if self.background and self.phase in ('recording', 'transcribing', 'starting'):
+            text = f'后台 {self.background} 段' + (' · ' + text if text else '')
         context = self.panel.get_style_context()
         if text != self.detail.get_text() or bool(text) != self.detail.get_visible():
             self.detail.set_text(text)
@@ -608,6 +619,7 @@ class Capsule:
             context.remove_class('input-warning')
             self.live_detail = ''
         self.phase = phase
+        self.background = message.get('background', self.background)
         title, keys, linger = PHASES[phase]
         if phase == 'done' and status in ('已填入原网页。', '已填入原输入框。'):
             title = status.rstrip('。')
@@ -639,6 +651,8 @@ class Capsule:
             message['detail'] = status + ' 录音已保留。右键可查看待处理录音。'
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
+        elif phase == 'transcribing' and message.get('canStart'):
+            self.hint.set_markup('<b>F9</b> 继续说   <b>F8</b> 取消')
         elif changed or not recording:
             self.hint.set_markup('   '.join(f'<b>{k}</b> {GLib.markup_escape_text(t)}' for k, t in keys))
         if phase in BUSY:
@@ -691,6 +705,9 @@ class Capsule:
             settings = message.get('settings') or {}
             hide_changed = bool(settings.get('autoHide')) != bool(self.settings.get('autoHide'))
             self.clips = message.get('clips') or []
+            self.tasks = message.get('tasks') or []
+            self.background = message.get('background', 0)
+            self.set_detail()
             self.history = message.get('history') or []
             self.settings = settings
             self.build_menu()

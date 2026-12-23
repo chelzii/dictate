@@ -13,7 +13,7 @@ const manifest=JSON.parse(await readFile(join(extension,'manifest.json'),'utf8')
 manifest.host_permissions.push('http://127.0.0.1/*','http://localhost/*'); // Test harness only; release uses activeTab.
 await writeFile(join(extension,'manifest.json'),JSON.stringify(manifest));
 const testHooks=`
-globalThis.__testRun=run;
+globalThis.__queue=queue;globalThis.__dispatch=dispatch;globalThis.__testRun=run;
 globalThis.__testBinding=backendBinding;
 globalThis.__sleep=sleepDictation;
 globalThis.deliveries=[];
@@ -39,9 +39,12 @@ globalThis.__mockDesktop=()=>{
   }};
 };`;
 // Shorten the stalled-page deadline only in the two timeout fixtures.
-const background=await readFile(join(extension,'background/index.js'),'utf8');
-await writeFile(join(extension,'background/index.js'),background.replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+'\n'+testHooks+
+const laneFile=join(extension,'background/lane.js');
+const laneCode=await readFile(laneFile,'utf8');
+await writeFile(laneFile,laneCode.replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+
   '\nglobalThis.setDeadline=ms=>TRANSCRIBE_TIMEOUT_MS=ms;');
+const background=await readFile(join(extension,'background/index.js'),'utf8');
+await writeFile(join(extension,'background/index.js'),background+'\n'+testHooks);
 const mock=`<!doctype html><meta charset="utf-8"><form><div role="textbox" contenteditable="true" data-composer-markdown><p><br></p></div><button type="button" id="start" aria-label="听写"></button><button type="button" id="finish" aria-label="停止听写" hidden></button><button type="button" id="cancel" aria-label="取消听写" hidden></button><button type="button" id="transcribeSend" aria-label="转录并发送" hidden></button></form><button type="button" id="send" aria-label="Send prompt">Send</button><script>
 window.sent=0;window.recorded=0;window.lastTrusted=false;window.stream=null;
 const start=document.querySelector('#start'),finish=document.querySelector('#finish'),cancel=document.querySelector('#cancel');
@@ -318,6 +321,7 @@ assert.equal(await evaluate(foreground.cdp,'mainTarget.value'),'主');
 console.log('PASS ungranted cross-origin iframe is refused without recording or parent insertion');
 
 // Supply the same mock to fresh backend pages created after cancelling a transcription.
+let onNewBackend;
 browser.on('Target.targetCreated',async({targetInfo})=>{
   if(targetInfo.type!=='page' || [backend.id,foreground.id].includes(targetInfo.targetId) ||
      (targetInfo.url && targetInfo.url!=='about:blank' && !targetInfo.url.startsWith('https://chatgpt.com/')))return;
@@ -325,6 +329,13 @@ browser.on('Target.targetCreated',async({targetInfo})=>{
   c.on('Fetch.requestPaused',p=>c.call('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:200,responseHeaders:[{name:'Content-Type',value:'text/html; charset=utf-8'}],body:Buffer.from(mock).toString('base64')}).catch(()=>{}));
   await c.call('Fetch.enable',{patterns:[{urlPattern:'https://chatgpt.com/*',resourceType:'Document'}]});
   await c.call('Page.navigate',{url:'https://chatgpt.com/'});
+  if(onNewBackend){
+    for(let i=0;i<100;i++){
+      if(await evaluate(c,'!!window.finish').catch(()=>false))break;
+      await pause(20);
+    }
+    await onNewBackend(c);
+  }
 });
 await browser.call('Target.setDiscoverTargets',{discover:true});
 await foreground.cdp.call('Page.navigate',{url:'http://127.0.0.1:'+server.address().port+'/'});await pause(150);
@@ -878,6 +889,126 @@ assert.equal((await state()).lastTiming.pageReason,'standby');
 assert.equal((await state()).backendTabId,backendId);
 assert.equal(await numberOfBackends(),totalTabs);
 console.log('PASS lost binding finds the previously verified idle document without opening a new tab');
+
+// Real extension, two separately controlled dictation documents and one shared
+// native port. The synthetic audio device may be opened by both documents.
+await resetBackend();
+await work("__queue.graceMs=2000");
+// The extension itself must create a hidden spare. Intercept its document
+// with the same local fixture as all other extension-created tabs.
+let extra;
+const secondary=body=>evaluate(extra,body);
+const prepareExtra=async c=>{
+  extra=c;
+  await secondary("window.ed=document.querySelector('[data-composer-markdown]')");
+  await secondary(holdResult);
+};
+onNewBackend=prepareExtra;
+const schedule=(id,fields={})=>work('__dispatch('+JSON.stringify({sessionId:id,keyAt:Date.now(),action:'toggle',mic:testDevice.label,...fields})+')');
+const stopJob=id=>schedule(id,{finishMic:testDevice.label,inputAudio:{issue:'ok'}});
+const cancelJob=id=>schedule(id,{action:'cancel'});
+const jobWait=async expression=>{
+  for(let i=0;i<240;i++){if(await work(expression))return;await pause(25);}
+  throw Error('queue wait timeout: '+expression+' '+JSON.stringify(await work("[...__queue.jobs].map(([id,j])=>[id,j.lane?.number,j.ref?.editorKey])")));
+};
+const started=(id,lane=1)=>jobWait(`chrome.storage.session.get(null).then(s=>{const x=s['${lane===1?'':'spare.'}dictationSession'];return x?.id==='${id}'&&x.phase==='recording'})`);
+const captured=id=>jobWait(`!!__queue.jobs.get('${id}')?.ref?.targetDocumentId`);
+const emptyQueue=()=>jobWait('__queue.jobs.size===0');
+const holdResult="finish.onclick=()=>{stop();start.hidden=true;window.complete=text=>{ed.textContent=text;start.hidden=false}}";
+await back(holdResult);
+assert((await schedule('quick1')).ok);await started('quick1');
+await front("target.value='';target.focus()");
+assert((await schedule('quick2')).ok);await captured('quick2');
+const quickDone=stopJob('quick1');
+await pause(100);await back("complete('短句')");
+assert((await quickDone).ok);
+await started('quick2');
+assert.equal(await numberOfBackends(),totalTabs);
+assert.equal(await front('area.value'),'短句');
+await cancelJob('quick2');await emptyQueue();
+console.log('PASS a short overlap reuses the primary without creating another page');
+
+await work("__queue.graceMs=80");
+await prepareArea();
+assert((await schedule('one')).ok);await started('one');
+const firstDone=stopJob('one');
+await front("target.value='';target.focus()");
+assert((await schedule('two')).ok);await started('two',2);
+assert(extra);
+onNewBackend=undefined;
+const secondDone=stopJob('two');
+await front("editable.innerHTML='';editable.focus();getSelection().collapse(editable,0)");
+assert((await schedule('three')).ok);await captured('three');
+await front("area.focus()");
+assert((await schedule('drop')).ok);await captured('drop');
+assert((await cancelJob('drop')).ok);
+assert.equal(await work('__queue.jobs.size'),3);
+await secondary("complete('乙')");
+assert((await secondDone).ok);
+await started('three',2);
+assert.deepEqual(await front('[area.value,target.value]'),['','乙']);
+const thirdDone=stopJob('three');
+await pause(100);await secondary("complete('丙')");
+assert((await thirdDone).ok);
+await back("complete('甲')");
+assert((await firstDone).ok);
+await emptyQueue();
+assert.deepEqual(await front('[area.value,target.value,editable.textContent]'),['甲','乙','丙']);
+assert.equal(await numberOfBackends(),totalTabs+1);
+console.log('PASS third job queues behind two live pages, one queued cancellation, B C A completion order');
+
+await prepareArea();
+await back(holdResult);
+assert((await schedule('same1')).ok);await started('same1');
+const previousDone=stopJob('same1');
+await pause(120);
+assert((await schedule('same2')).ok);await captured('same2');
+assert.equal(await work("__queue.jobs.get('same2').lane?.number || 0"),0);
+await back("complete('先')");
+assert((await previousDone).ok);
+await started('same2');
+const nextDone=stopJob('same2');
+await pause(120);
+await back("complete('后')");
+assert((await nextDone).ok);await emptyQueue();
+assert.equal(await front('area.value'),'先后');
+assert.equal(await secondary('sent'),0);
+console.log('PASS same textarea reuses only a verified preceding change and preserves speaking order');
+// The first insert creates a text node inside an initially empty contenteditable.
+await front("editable.innerHTML='';editable.focus();getSelection().collapse(editable,0)");
+assert((await schedule('rich1')).ok);await started('rich1');
+const richDone=stopJob('rich1');
+await pause(120);
+assert((await schedule('rich2')).ok);await captured('rich2');
+await front("target.focus()");
+await back("complete('甲')");
+assert((await richDone).ok);await started('rich2');
+const appended=stopJob('rich2');
+await pause(120);await back("complete('乙')");
+assert((await appended).ok);await emptyQueue();
+assert.deepEqual(await front('[editable.textContent,document.activeElement===target]'),['甲乙',true]);
+console.log('PASS two overlapping dictations in an empty rich editor append without stealing focus');
+
+// Cancel one active stream and let its sibling finish normally.
+await prepareArea();
+assert((await schedule('stay')).ok);await started('stay');
+await front("target.value='';target.focus()");
+assert((await schedule('cancel-me')).ok);await started('cancel-me',2);
+await cancelJob('cancel-me');
+await jobWait("!__queue.jobs.has('cancel-me')");
+assert(await back("stream.active"));
+assert(!await secondary("stream.active"));
+const keptJob=stopJob('stay');
+await pause(120);await back("complete('保留')");
+assert((await keptJob).ok);await emptyQueue();
+assert.deepEqual(await front('[area.value,target.value]'),['保留','']);
+assert.equal(await numberOfBackends(),totalTabs+1);
+console.log('PASS cancelling an active spare stops only its own stream and cannot change the other target');
+
+await work('__queue.spare.expire()');
+assert.equal(await numberOfBackends(),totalTabs);
+await work('__queue.graceMs=2000');
+console.log('PASS clean hidden spare expires without closing the primary');
 
 await resetBackend();
 assert((await desktop()).ok);

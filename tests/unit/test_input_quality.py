@@ -110,8 +110,9 @@ class InputQualityTests(unittest.TestCase):
     @patch('dictate.daemon.time.monotonic')
     def test_quiet_words_keep_pause_timer_alive_after_normal_onset(self, clock):
         d = Daemon.__new__(Daemon)
+        d.init_jobs()
         d.panel = d.meter = Mock()
-        d.live = Mock()
+        d.current.live = Mock()
         clock.return_value = 10
         d.start_recording(480000)
         d.on_level(.03)
@@ -126,23 +127,24 @@ class InputQualityTests(unittest.TestCase):
 
     def test_volume_warning_updates_only_when_changed_without_stopping_audio(self):
         d = Daemon.__new__(Daemon)
+        d.init_jobs()
         d.settings = {'autoStopOnPause': False}
         d.panel = Mock()
         d.meter = Mock()
-        d.live = Mock(ready=True, stop_at=None, quality=InputQuality())
-        d.live.quality.settings(device(volumes=(.08,.08)))
+        d.current.live = Mock(ready=True, stop_at=None, quality=InputQuality())
+        d.current.live.quality.settings(device(volumes=(.08,.08)))
         for _ in range(8):
-            d.live.quality.observe(.06)
+            d.current.live.quality.observe(.06)
         d.start_recording(480000)
         d.recording_tick()
         d.recording_tick()
         self.assertEqual(d.panel.send.call_count, 1)
         self.assertIn('8%', d.panel.send.call_args.args[0]['text'])
-        d.live.refresh_volume.side_effect = lambda: d.live.quality.settings(device())
+        d.current.live.refresh_volume.side_effect = lambda: d.current.live.quality.settings(device())
         d.recording['nextRefresh'] = 0
         d.recording_tick()
         self.assertEqual(d.panel.send.call_args.args[0]['text'], '')
-        d.live.finish.assert_not_called()
+        d.current.live.finish.assert_not_called()
 
 
 if __name__ == '__main__':

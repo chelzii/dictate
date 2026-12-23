@@ -5,7 +5,7 @@
 目标是 Ubuntu X11、Google Chrome、Python 3.10+ 和已登录可用的 ChatGPT 网页。用 `echo "$XDG_SESSION_TYPE"` 确认 X11；Wayland 暂不支持。请在自己的桌面终端操作，不使用 sudo 运行安装器。
 
 ```bash
-sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core xclip pipewire-bin fonts-noto-cjk
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin fonts-noto-cjk
 ```
 
 提示音可选安装 `libcanberra-gtk3-bin`。安装器准备自己的虚拟环境，需要 pip 可以安装 python-xlib；pulsectl 是音量和停顿检测的可选依赖。

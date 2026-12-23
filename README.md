@@ -6,7 +6,7 @@ Ubuntu X11 上的全局语音输入工具。复用已登录的 ChatGPT 网页听
 
 [下载最新正式版](https://github.com/chelzii/dictate/releases/latest) · [更新记录](CHANGELOG.md) · [安装与升级](docs/INSTALL.md) · [排障](docs/TROUBLESHOOTING.md)
 
-## 连续听写（0.3.0 开发预览，尚未发布）
+## 连续听写
 
 开启默认的“按下即录”后，讲完第一段按 F9 停录。切到另一个输入框，再按 F9 就能继续说。上一段会在后台转写。桌面客户端、不同标签页、同一网页里的多个输入框都走这条流程。
 

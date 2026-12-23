@@ -71,7 +71,7 @@ def atomic_write(path, content, mode=0o644):
     temporary.replace(path)
 
 
-def launcher(command):
+def launcher(python, module):
     # Chrome and login sessions do not inherit the installing terminal's overrides.
     # XDG_RUNTIME_DIR, DISPLAY and the session bus must come from the current session.
     env = {'PYTHONPATH': INSTALL / 'current', 'DICTATION_INSTALL_ROOT': INSTALL,
@@ -81,7 +81,12 @@ def launcher(command):
         if os.environ.get(key):
             env[key] = os.environ[key]
     exports = ''.join(f'export {k}={shlex.quote(str(v))}\n' for k, v in env.items())
-    return '#!/bin/sh\n' + exports + 'exec ' + shlex.join(map(str, command)) + ' "$@"\n'
+    # Background processes must not keep a checkout or an extracted ZIP as their cwd.
+    # The CLI needs its caller's cwd to resolve relative --source arguments.
+    if module != 'cli':
+        exports += 'cd "$DICTATION_INSTALL_ROOT" || exit 1\n'
+    command = shlex.join([str(python), '-m', 'dictate.' + module])
+    return '#!/bin/sh\n' + exports + 'exec ' + command + ' "$@"\n'
 
 
 def desktop_entry():
@@ -168,8 +173,8 @@ def install(source=SOURCE):
         shutil.copytree(package, release / 'dictate', ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
         shutil.copytree(browser, release / 'extension', ignore=shutil.ignore_patterns('_metadata', '.git'))
         env = dict(os.environ, PYTHONPATH=str(release))
-        subprocess.run([str(python), '-c', 'import dictate.daemon; import dictate.bridge'], env=env, check=True, capture_output=True)
-        subprocess.run([GTK_PYTHON, '-c', 'import dictate.overlay'], env=env, check=True, capture_output=True)
+        subprocess.run([str(python), '-c', 'import dictate.daemon; import dictate.bridge'], cwd=release, env=env, check=True, capture_output=True)
+        subprocess.run([GTK_PYTHON, '-c', 'import dictate.overlay'], cwd=release, env=env, check=True, capture_output=True)
         temporary = INSTALL / 'current.new'
         temporary.unlink(missing_ok=True)
         temporary.symlink_to(release.relative_to(INSTALL))
@@ -183,7 +188,7 @@ def install(source=SOURCE):
             extension.rename(release / 'old-extension')
         (release / 'extension').rename(extension)
         for path, module in [(INSTALL / 'daemon', 'daemon'), (INSTALL / 'bridge', 'bridge'), (COMMAND, 'cli')]:
-            atomic_write(path, launcher([python, '-m', 'dictate.' + module]), 0o755)
+            atomic_write(path, launcher(python, module), 0o755)
         host = {'name': HOST_NAME, 'description': 'dictate desktop bridge', 'path': str(INSTALL / 'bridge'),
                 'type': 'stdio', 'allowed_origins': [f'chrome-extension://{identity}/']}
         for path in manifests():
@@ -228,7 +233,11 @@ def install(source=SOURCE):
 def update(source):
     if not (INSTALL / 'installation.json').is_file():
         raise RuntimeError('没有安装记录，请先从源码或发布包运行 install。')
-    install(source)
+    # Future releases can change the installation layout or checks.
+    installer = source / 'scripts/dictate.py'
+    if not installer.is_file() or not (source / 'native/dictate/install.py').is_file():
+        raise ValueError('请指定完整的 dictate 源码或发布包目录。')
+    subprocess.run([sys.executable, str(installer), 'install'], cwd=source, check=True)
 
 
 def uninstall():

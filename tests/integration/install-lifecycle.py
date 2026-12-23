@@ -79,6 +79,8 @@ def check(home, display):
         assert not Path(defaults['install']).exists()
         paths = json.loads(run('paths'))
         run('install')
+        pid = int((Path(paths['cache']) / 'daemon.pid').read_text())
+        assert Path('/proc', str(pid), 'cwd').samefile(install)
         assert status()['running']
         assert Path(paths['extension']) == install / 'extension'
         assert Path(paths['autostart']).is_file()
@@ -113,6 +115,8 @@ app = Gio.DesktopAppInfo.new_from_filename(sys.argv[1])
 assert app and app.launch([], None)
 """, paths['autostart']], env=clean, check=True, cwd=home)
         wait_until(lambda: status()['running'])
+        pid = int((Path(paths['cache']) / 'daemon.pid').read_text())
+        assert Path('/proc', str(pid), 'cwd').samefile(install)
         print('PASS desktop autostart with spaces, quotes, dollar, percent and non-ASCII characters', flush=True)
         check_chrome(clean, paths, status)
         before = settings.read_bytes()

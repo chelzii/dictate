@@ -1,3 +1,5 @@
+import {connection} from './connection.js';
+
 // One foreground capture, at most two independent ChatGPT documents.
 // The daemon owns PCM. Queue entries contain only routing and timing information.
 export class DictationQueue {
@@ -49,11 +51,11 @@ export class DictationQueue {
       return this.pump();
     }
     if(this.spare.owner || this.warming || this.spare.busy())return;
-    if(this.spare.warm && navigator.onLine!==false)return this.assign(job,this.spare);
-    if(navigator.onLine===false){
+    if(connection()!=='online'){
       this.timer=setTimeout(()=>this.pump(),1000);
       return;
     }
+    if(this.spare.warm)return this.assign(job,this.spare);
     const delay=Math.max(this.retryAfter,job.queuedAt+this.graceMs)-Date.now();
     if(delay>0){
       this.timer=setTimeout(()=>this.pump(),delay);

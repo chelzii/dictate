@@ -17,6 +17,15 @@ globalThis.__queue=queue;globalThis.__dispatch=dispatch;globalThis.__testRun=run
 globalThis.__testBinding=backendBinding;
 globalThis.__sleep=sleepDictation;
 globalThis.deliveries=[];
+globalThis.routeChecks=[];
+globalThis.testRoute=200;
+// Keep the synthetic service fully local, even when the OS says it is online.
+globalThis.fetch=async (url,opts)=>{
+  routeChecks.push([url,opts.method,opts.credentials,opts.body===undefined,opts.cache]);
+  if(testRoute==='timeout')return new Promise((_,reject)=>opts.signal.addEventListener('abort',()=>reject(opts.signal.reason)));
+  if(!testRoute)throw new TypeError('network unavailable');
+  return new Response(null,{status:testRoute});
+};
 globalThis.__mockDesktop=()=>{
   clearTimeout(reconnectTimer);
   nativePort={postMessage(m){
@@ -40,10 +49,16 @@ globalThis.__mockDesktop=()=>{
   }};
 };`;
 // Shorten the stalled-page deadline only in the two timeout fixtures.
+const connectionFile=join(extension,'background/connection.js');
+await writeFile(connectionFile,(await readFile(connectionFile,'utf8'))
+  .replace('const PROBE_TIMEOUT_MS=4000;', 'const PROBE_TIMEOUT_MS=300;'));
 const laneFile=join(extension,'background/lane.js');
 const laneCode=await readFile(laneFile,'utf8');
-await writeFile(laneFile,laneCode.replace('const PREVIEW_MS=8000;', 'const PREVIEW_MS=200;').replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+
-  '\nglobalThis.setDeadline=ms=>TRANSCRIBE_TIMEOUT_MS=ms;');
+await writeFile(laneFile,laneCode
+  .replace('const STALL_MS=6000;', 'const STALL_MS=500;')
+  .replace('const OUTAGE_MS=', 'let OUTAGE_MS=')
+  .replace('const PREVIEW_MS=8000;', 'const PREVIEW_MS=200;').replace('const TRANSCRIBE_TIMEOUT_MS=', 'let TRANSCRIBE_TIMEOUT_MS=')+
+  '\nglobalThis.setDeadline=ms=>TRANSCRIBE_TIMEOUT_MS=ms;globalThis.testOutage=ms=>OUTAGE_MS=ms;');
 const background=await readFile(join(extension,'background/index.js'),'utf8');
 await writeFile(join(extension,'background/index.js'),background+'\n'+testHooks);
 const mock=`<!doctype html><meta charset="utf-8"><form><div role="textbox" contenteditable="true" data-composer-markdown><p><br></p></div><button type="button" id="start" aria-label="听写"></button><button type="button" id="finish" aria-label="停止听写" hidden></button><button type="button" id="cancel" aria-label="取消听写" hidden></button><button type="button" id="transcribeSend" aria-label="转录并发送" hidden></button></form><button type="button" id="send" aria-label="Send prompt">Send</button><script>
@@ -735,6 +750,71 @@ assert.deepEqual(await back('[tries,recorded,sent]'),[1,beforeRetry+1,0]);
 assert.equal(await work('deliveries.length'),count+1);
 assert.equal(await work('deliveries.at(-1).text'),'重试成功');
 console.log('PASS offline transcription waits and retries in place once without another recording');
+
+// Online Wi-Fi is not proof that the configured proxy works. Keep the original
+// page and check it for a late result without replaying the microphone.
+const route=async value=>work('globalThis.testRoute='+JSON.stringify(value));
+const waitProbe=async()=>{
+  for(let n=0;n<130;n++){if(await work('routeChecks.length'))return;await pause(30);}
+  throw Error('missing reachability probe');
+};
+await resetBackend();
+await work("routeChecks.length=0");
+assert((await sessionStart()).ok);
+assert((await sessionEnd()).ok);
+assert.equal(await work('routeChecks.length'),0);
+console.log('PASS healthy recording needs no additional network check');
+
+await resetBackend();
+await work("setDeadline(1800);routeChecks.length=0");
+await route('timeout');
+const priorSubmits=await back('recorded');
+await back("finish.onclick=()=>{stop();start.hidden=true;ed.textContent='前半句'}");
+assert((await sessionStart()).ok);
+const delayed=sessionEnd();
+await waitProbe();await pause(1900);
+assert.equal((await state()).dictationSession.phase,'transcribing');
+assert.equal(await front('area.value'),'');
+assert.deepEqual(await work('routeChecks[0]'),['https://chatgpt.com/','HEAD','omit',true,'no-store']);
+await back("ed.textContent='前半句和完整结尾';start.hidden=false");
+assert((await delayed).ok);
+assert.equal(await front('area.value'),'前半句和完整结尾');
+assert.equal(await back('recorded'),priorSubmits+1);
+assert.equal((await state()).lastTiming.networkIssue,'unreachable');
+assert((await state()).lastTiming.networkWaitMs>0);
+console.log('PASS delayed result beats a timed-out proxy probe, no resubmit or premature insertion');
+await route(200);await work('setDeadline(90000)');
+
+await resetBackend();
+await back(retryUI);
+assert((await sessionStart()).ok);
+await work("routeChecks.length=0");
+await route(503);
+const serviceRetry=sessionEnd();
+await waitProbe();await pause(1500);
+assert.deepEqual(await back('[tries,sent]'),[0,0]);
+await route(200);
+assert((await serviceRetry).ok);
+assert.deepEqual(await back('[tries,sent]'),[1,0]);
+assert.equal((await state()).lastTiming.webRetries,1);
+assert.equal((await state()).lastTiming.networkIssue,'unreachable');
+assert.equal(await front('area.value'),'重试成功');
+console.log('PASS 503 holds the original retry action until recovery, then clicks just once');
+
+// An outage still has a bound. Expiry must not click Retry or report an insert.
+await resetBackend();
+await back(retryUI);
+assert((await sessionStart()).ok);
+await work('testOutage(500)');
+await route(0);
+const expiredNetwork=await sessionEnd();
+assert.match(expiredNetwork.error,/等待 ChatGPT 连接恢复超时/);
+assert.deepEqual(await back('[tries,sent]'),[0,0]);
+assert.equal(await front('area.value'),'');
+await route(200);
+await work('testOutage(600000)');
+await back('failure.remove()');
+console.log('PASS network wait has a separate limit and never clicks Retry while unreachable');
 
 await resetBackend();
 await back(retryUI);

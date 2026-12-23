@@ -93,6 +93,7 @@ class Job:
     committing: bool = False
     delivered: bool = False
     queued: bool = False
+    waiting: bool = False
     editor_hint: str | None = None
     copy_only: bool | None = None
     backlog_ms: int = 0
@@ -106,9 +107,15 @@ class Job:
     def stage(self):
         if self.committing:
             return '回填中'
+        if self.waiting:
+            return '等待网络'
         if self.queued:
             return '排队中'
         return '转写中' if self.phase == 'transcribing' else '传送中'
+
+    @property
+    def can_keep(self):
+        return self.waiting and self.stopped and not self.committing and bool(self.saved_audio or self.live)
 
     @property
     def stopped(self):
@@ -229,7 +236,7 @@ class Daemon:
         if self.panel.alive():
             # The menu only displays the first 22 characters. Copy still uses the full text by id.
             tasks = [dict(id=j.session_id, at=time.strftime('%H:%M:%S', time.localtime(j.started)),
-                          stage=j.stage, cancellable=not j.committing)
+                          stage=j.stage, cancellable=not j.committing, keep=j.can_keep)
                      for j in self.jobs() if j.active and j.stopped and j.session_id]
             items = [{**item, 'text': ' '.join(item['text'].split())[:23]} for item in self.menu_history()]
             clips = [dict(info, id=key, busy=self.busy_clip(mic))
@@ -372,6 +379,9 @@ class Daemon:
                 self.push_menu()
         if action == 'cancel' and old.committing:
             return
+        if action == 'cancel' and old.can_keep:
+            self.cancel_job(old)
+            return
         if action == 'cancel' and not old.active and not old.pending_insert and not old.retry_id and self.background:
             self.cancel_job(next(reversed(self.background.values())))
             return
@@ -447,7 +457,7 @@ class Daemon:
                 if self.current.editor:
                     fields['target'] = dict(target, nativeEditor=True)
             self.current.started = key_at
-            self.current.queued = False
+            self.current.queued = self.current.waiting = False
             self.current.editor_hint = None
             self.current.committing = False
             self.current.delivered = False
@@ -479,6 +489,11 @@ class Daemon:
 
     def cancel_job(self, job):
         if not job.active or job.committing:
+            return
+        if job.can_keep:
+            # Stop the page's wait, but let the normal recovery path take the PCM.
+            self.on_status({'phase': 'error', 'status': '已停止等待网络。'}, job)
+            self.command('cancel', job=job)
             return
         if job is self.current:
             self.on_key('cancel')
@@ -726,8 +741,12 @@ class Daemon:
                 self.on_status({'phase': 'error', 'ok': False, 'status': message.get('error') or '网页未接入本次录音。'},job)
         elif kind == 'status':
             self.on_status(message, job)
-        elif kind == 'progress' and job is self.current and job.phase == 'transcribing':
-            self.panel.send({'type': 'detail', 'text': message.get('detail', '')})
+        elif kind == 'progress' and job.phase == 'transcribing':
+            if 'waiting' in message:
+                job.waiting = message['waiting']
+                self.push_menu()
+            if job is self.current:
+                self.panel.send({'type': 'detail', 'text': message.get('detail', '')})
         elif kind == 'renew-audio':
             mic = job.live if job else None
             ok = bool(mic and job.session_id == message.get('sessionId') and not job.cancelled
@@ -764,7 +783,8 @@ class Daemon:
                 job.preview = text
                 self.push_menu()
                 if job is self.current:
-                    self.panel.send({'type': 'detail', 'text': '仍在转写，右键可复制未确认文字'})
+                    detail = '等待网络' if job.waiting else '仍在转写'
+                    self.panel.send({'type': 'detail', 'text': detail + '，右键可复制未确认文字'})
         elif kind == 'retain' and not job.cancelled:
             # A bound webpage changed before delivery. Keep F8 available without a second paste.
             text = message.get('text')
@@ -888,6 +908,10 @@ class Daemon:
             job.cancelled = False
         if job.cancelled and phase in ('starting', 'recording', 'transcribing'):
             return
+        if phase in ('cancelled', 'cancelling') and job.can_keep:
+            phase = 'error'
+            message = {'status': '已停止等待网络。'}
+        job.waiting = bool(message.get('waiting'))
         if job.mic_failure and phase in ('cancelled', 'error'):
             phase = 'error'
             message = {'phase':phase, 'status':job.mic_failure, 'ok':False}
@@ -1091,6 +1115,8 @@ class Daemon:
 
     @staticmethod
     def stopped_hint(job):
+        if job.waiting:
+            return '录音已保留，等待网络恢复'
         if job.queued:
             return '已停录，正在排队，录音已保留'
         if job.live.stop_reason == 'replay':

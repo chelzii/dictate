@@ -304,7 +304,8 @@ class Capsule:
         if self.tasks:
             active = submenu_for(self.menu, f'正在处理（{len(self.tasks)}）')
             for task in self.tasks:
-                button = Gtk.MenuItem(label=f"{task['at']}  {task['stage']}    取消这段")
+                action = '保留录音' if task.get('keep') else '取消这段'
+                button = Gtk.MenuItem(label=f"{task['at']}  {task['stage']}    {action}")
                 button.set_sensitive(task['cancellable'])
                 button.connect('activate', lambda _, key=task['id']: send({'action': 'cancel-job', 'sessionId': key}))
                 active.append(button)
@@ -534,7 +535,8 @@ class Capsule:
 
     def transcribing_hint(self):
         resume = '<b>F9</b> 继续说   ' if self.can_start and not self.full else ''
-        self.hint.set_markup(resume + '<b>F8</b> 取消')
+        keep = self.tasks and self.tasks[-1].get('keep')
+        self.hint.set_markup(resume + ('<b>F8</b> 保留录音' if keep else '<b>F8</b> 取消'))
 
     def set_detail(self):
         text = self.live_detail or self.base_detail

@@ -418,6 +418,47 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertEqual(d.background, {})
         self.assertEqual(d.audio_count(), 0)
 
+    def test_f8_during_network_wait_keeps_audio_and_ignores_late_result(self):
+        d = self.start_pair()
+        d.on_key('toggle', 14)
+        mic = d.current.live
+        d.on_bridge(dict(type='status', sessionId='b', phase='transcribing'))
+        d.on_bridge(dict(type='progress', sessionId='b', waiting=True))
+        self.assertTrue(d.current.can_keep)
+        d.on_key('cancel')
+        self.assertIs(d.clips['b'][0], mic)
+        self.assertEqual(d.current.retry_id, 'b')
+        d.command.assert_called_with('cancel', job=d.current)
+        d.on_bridge(dict(type='status', sessionId='b', phase='cancelled'))
+        d.on_bridge(dict(type='insert', sessionId='b', text='late', web=True))
+        self.assertTrue(d.send_bridge.call_args.args[0]['cancelled'])
+        self.assertEqual(d.current.retry_id, 'b')
+        self.assertEqual(list(d.background), ['a'])
+
+    def test_save_waiting_job_does_not_affect_foreground(self):
+        d = self.start_pair()
+        a = d.background['a']
+        d.on_bridge(dict(type='status', sessionId='a', phase='starting', waiting=True))
+        self.assertEqual(a.stage, '等待网络')
+        mic = a.live
+        d.on_panel(dict(action='cancel-job', sessionId='a'))
+        d.command.assert_called_with('cancel', job=a)
+        self.assertIs(d.clips['a'][0], mic)
+        self.assertIsNone(d.current.live.stop_at)
+        self.assertFalse(d.current.waiting)
+        self.assertFalse(d.background)
+
+    def test_recovered_connection_restores_normal_cancel_semantics(self):
+        d = self.start_pair()
+        d.on_key('toggle', 14)
+        d.on_bridge(dict(type='status', sessionId='b', phase='transcribing'))
+        for waiting in (True,False):
+            d.on_bridge(dict(type='progress', sessionId='b', waiting=waiting))
+            self.assertEqual(d.current.can_keep, waiting)
+        d.on_key('cancel')
+        self.assertFalse(d.clips)
+        self.assertTrue(d.current.cancelled)
+
     def test_loss_of_both_pages_keeps_two_utterances_and_continues_capture(self):
         d = self.start_pair()
         d.drop_bridge()

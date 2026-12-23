@@ -1,3 +1,5 @@
+import {CHATGPT_URL, connection, confirmed} from './connection.js';
+
 // The root compatibility manifest exists only on previously installed machines.
 const ASSET_ROOT=chrome.runtime.getManifest().background.service_worker.startsWith('extension/')?'extension/':'';
 export const SESSION_KEY='dictationSession';
@@ -6,6 +8,9 @@ const watchdog=id=>'dictation-watchdog-'+id;
 const BUILD=crypto.randomUUID();
 // Keep 250 ms of text stability, counting time already observed before the idle button.
 const TRANSCRIBE_TIMEOUT_MS=90000;
+const PAGE_LOAD_MS=180000;
+const STALL_MS=6000;
+const OUTAGE_MS=10*60*1000;
 const STABLE_MS=250;
 const PREVIEW_MS=8000;
 const READY_STABLE_MS=80;
@@ -39,7 +44,6 @@ export function createLane(number,host){
     if(host.limit>0)return host.limit;
     const {recordLimitMs}=await chrome.storage.local.get('recordLimitMs');return recordLimitMs>0?recordLimitMs:RECORD_LIMIT_MS;
   }
-  const CHATGPT_URL='https://chatgpt.com/';
   let busy=false;
   let cleaning=false, nextStart;
   const PAGE_CLOSED='听写页已关闭，录音已停止。下次 F9 会重新打开。';
@@ -168,7 +172,7 @@ export function createLane(number,host){
     const span=(a,b)=>t[a] && t[b]?t[b]-t[a]:undefined;
     const entry={at:new Date().toISOString(),version:chrome.runtime.getManifest().version,sessionId:s.id,
       lane:t.lane,queueMs:t.queueMs,firstAudioMs:t.firstAudioMs,audioDurationMs:t.audioDurationMs,backlogMs:t.backlogMs,inputAudio:t.inputAudio,cleanupMs:span('inserted','cleaned'),
-      offlineMs:t.offlineMs,pageReloads:t.reloads,webRetries:t.webRetries,offlineReplay:t.offlineReplay,
+      offlineMs:t.offlineMs,networkWaitMs:t.networkWaitMs,networkIssue:t.networkIssue,pageReloads:t.reloads,webRetries:t.webRetries,offlineReplay:t.offlineReplay,
       startRecovery:t.startRecovery,micState:t.micState,renewedMic:t.renewedMic,pageBlocked:t.pageBlocked,
       pageReason:t.pageReason,editorBound:!!s.targetDocumentId || !!s.desktopBound,desktopBound:s.desktopBound,
       editorIssue:s.editorIssue,delivery:t.delivery,verifyMs:span('written','inserted'),candidate:t.candidate,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
@@ -476,33 +480,32 @@ export function createLane(number,host){
     return result?.result;
   }
 
-  const NETWORK_WAIT_MS=180000;
   const onChatGPT=url=>/^https:\/\/chatgpt\.com(?:\/|$)/.test(url || '');
-  async function networkNotice(s,detail){
+  async function networkNotice(s,detail,waiting=false){
     if(s.warming)return;
-    if(s.phase==='starting')await publishStatus('starting',detail,true,{detail});
+    if(s.phase==='starting')await publishStatus('starting',detail,true,{detail,waiting});
     else {
-      try{host.port?.postMessage({type:'progress',sessionId:s.desktopId,detail});}catch{}
+      try{host.port?.postMessage({type:'progress',sessionId:s.desktopId,detail,waiting});}catch{}
       await toast(s,detail);
     }
   }
-  // Online is only a hint. Actual readiness is determined by the page and its controls.
+
+  // Starting and replaying can wait for connectivity. Once submitted, keep
+  // watching the same page: its response is authoritative even during an outage.
   async function waitOnline(s,deadline){
-    if(navigator.onLine!==false)return;
-    await networkNotice(s,s.phase==='starting'?'网络已断开，等待恢复后连接听写页…':'网络已断开，等待恢复后继续转写…');
+    const issue=connection();
+    if(issue==='online')return;
     const began=Date.now();
-    let wake;
-    const online=()=>wake?.();
-    self.addEventListener('online',online);
-    try{
-      while(navigator.onLine===false){
-        checkCancelled();
-        if(Date.now()>=deadline)throw Error('等待网络恢复超时。');
-        await Promise.race([new Promise(resolve=>{wake=resolve;}),pause(1000),cancelSignal]);
-      }
+    s.t.networkIssue=issue;
+    await networkNotice(s,'连接中断，网络恢复后继续处理',true);
+    while(connection(true)!=='online'){
       checkCancelled();
-      s.t.offlineMs=(s.t.offlineMs || 0)+Date.now()-began;
-    }finally{self.removeEventListener('online',online);}
+      if(Date.now()>=deadline)throw Error('等待网络恢复超时。');
+      await Promise.race([pause(500),cancelSignal]);
+    }
+    checkCancelled();
+    s.t.offlineMs=(s.t.offlineMs || 0)+Date.now()-began;
+    await networkNotice(s,'已恢复连接，正在接入听写页…');
   }
 
   function failedDocument(e){
@@ -604,8 +607,8 @@ export function createLane(number,host){
     checkCancelled();
     await publishStatus('starting',s.mic?'正在接入本机录音…':'正在准备后台 ChatGPT 听写页，请等待录音提示。');
     const config=await settings();
-    const deadline=Date.now()+NETWORK_WAIT_MS;
-    await waitOnline(s,deadline);
+    await waitOnline(s,Date.now()+OUTAGE_MS);
+    const deadline=Date.now()+PAGE_LOAD_MS;
     const bound=await backendBinding(t);
     const discarding=bound?await pendingDiscard(bound):null;
     if(discarding){
@@ -838,40 +841,9 @@ export function createLane(number,host){
       chrome.alarms.create(watchdog(s.id),{delayInMinutes:Math.max(.5,limitMs/60000+.5)})]);
     checkCancelled();
   }
-  async function finish(s,keyAt,reason){
-    activeSession=s;
-    clearTimeout(limitTimer);
-    const {selectors}=await settings();
-    if(!s.t.stopKey)mark(s,'stopKey',keyAt);
-    // If the network is already down, don't submit a doomed request or record
-    // minutes of silence. Only rewind an explicitly unsubmitted local recording.
-    if(s.mic && s.desktopId && s.t.inputAudio && navigator.onLine===false){
-      if(s.t.offlineReplay)throw Error('网络再次中断，请恢复后重试。');
-      await chrome.alarms.clear(watchdog(s.id));
-      await page(s,'click','cancel',selectors);
-      await waitFor(s,selectors,st=>st.start && !st.cancel && !st.finish,3000,'未确认网页已停录。');
-      s.clickedStart=false;
-      s.phase='waiting';
-      s.t.offlineReplay=true;
-      await save(s);
-      await publishStatus('transcribing','已停录，等待网络恢复。',true,{detail:'已停录，等待网络恢复…'});
-      await waitOnline(s,Date.now()+NETWORK_WAIT_MS);
-      checkCancelled();
-      const replay=await host.request({type:'replay-audio',sessionId:s.desktopId});
-      checkCancelled();
-      if(!replay.ok)throw Error('无法重新接入录音，请稍后重试。');
-      s.mic=replay.mic;
-      s.phase='starting';
-      await beginRecording(s,{selectors});
-      return;
-    }
-    s.phase='transcribing';
-    // Stop the recording first: everything else can happen while ChatGPT transcribes.
-    const clicking=page(s,'click','finish',selectors,s.backendUserEdits).then(()=>mark(s,'finishClick'));
-    const detail=reason==='limit'?`已到 ${Math.round(s.limitMs/60000)} 分钟上限，自动结束并转写`:
-      editorHint(s);
-    if(reason)(s.t??={}).autoFinish=reason;
-    await Promise.all([chrome.alarms.clear(watchdog(s.id)),save(s),clicking.then(()=>publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail})),badge('…'),toast(s,'ChatGPT 正在转写…')]);
+  // Only this step can approve transcript delivery. Retry, delay and partial
+  // text all refer to the document that accepted this recording.
+  async function awaitTranscript(s,selectors){
     const ready=st=>st.start && !st.finish && !st.cancel && !st.retry && (st.text || '').trim();
     const timeout='转写等待超时。请查看原听写页，若已有文字，可手动复制。';
     const input=s.t.inputAudio;
@@ -893,7 +865,7 @@ export function createLane(number,host){
     // An empty idle page does not tell us whether the microphone or the service failed.
     let emptySince=0,lastText,lastTextChangedAt=Date.now(),previewed=false;
     const nothing=st=>st.start && !st.finish && !st.cancel && !(st.text || '').trim();
-    const traced=st=>{
+    const observe=st=>{
       if(st.userEdits!==s.backendUserEdits){
         delete s.partial;
         throw Error('原听写页已被编辑，已保留草稿，未自动粘贴。');
@@ -915,42 +887,68 @@ export function createLane(number,host){
       }
       const sig=signature(st);if(sig!==last && trace.length<12){last=sig;trace.push([Date.now()-s.t.finishClick,+st.start,+st.finish,+st.cancel,(st.text || '').length]);}
       emptySince=nothing(st)?emptySince || Date.now():0;
-      return ready(st) || navigator.onLine===false || (!st.finish && st.retry) ||
-        (emptySince && Date.now()-emptySince>=emptyGrace);
     };
-    const networkDeadline=Date.now()+NETWORK_WAIT_MS;
-    let st=await waitFor(s,selectors,traced,TRANSCRIBE_TIMEOUT_MS,timeout);
-    // Only the same document may retry its own failed transcription. Never send a
-    // second recording automatically if the server's response is ambiguous.
+    // A network outage has a separate, bounded budget. An unchanged editor is
+    // never enough to infer completion or authorize another audio submission.
+    const awaitResult=async(initial)=>{
+      let st=initial || await page(s,'state',selectors);
+      let pausedAt=0,waited=s.t.networkWaitMs || 0;
+      for(;;){
+        checkCancelled();
+        observe(st);
+        const now=Date.now();
+        const complete=ready(st);
+        const retry=st.retry && !st.finish;
+        const blank=!!emptySince && now-emptySince>=emptyGrace;
+        const link=complete?'online':connection(pausedAt>0 || retry || blank || now-lastTextChangedAt>=STALL_MS);
+        if(link==='offline' || link==='unreachable'){
+          if(!pausedAt){
+            pausedAt=now;
+            s.t.networkIssue=link;
+            await networkNotice(s,'连接中断，已保留录音，正在原页等待恢复',true);
+          }
+          s.t.networkWaitMs=waited+now-pausedAt;
+          if(s.t.networkWaitMs>=OUTAGE_MS)throw Error('等待 ChatGPT 连接恢复超时。');
+        }else if(link==='online'){
+          if(pausedAt){
+            waited+=now-pausedAt;
+            s.t.networkWaitMs=waited;
+            deadline+=now-pausedAt;
+            pausedAt=emptySince=0;
+            if(!complete)await networkNotice(s,'连接已恢复，正在核对原页结果…');
+          }
+          if(complete || retry || (blank && emptySince>0))return st;
+          if(now>=deadline)throw Error(timeout);
+        }
+        const next=await Promise.race([nextState(s,selectors,st,pausedAt?1000:400),cancelSignal]);
+        if(next)st=next;
+      }
+    };
+    let st=await awaitResult();
+    let attempts=0;
     while(!ready(st)){
       checkCancelled();
-      if(navigator.onLine===false){
-        await waitOnline(s,networkDeadline);
-        await networkNotice(s,'网络已恢复，等待网页返回文字…');
-        emptySince=0;
-        deadline=Date.now()+TRANSCRIBE_TIMEOUT_MS;
-        st=await waitFor(s,selectors,traced,TRANSCRIBE_TIMEOUT_MS,timeout);
-        continue;
-      }
-      if(st.retry && s.t.firstText)throw Error('听写页同时有文字和重试提示，请核对结果。');
+      if(st.retry && st.text?.trim())throw Error('听写页同时有文字和重试提示，请核对结果。');
       if(!st.retry)throw Error(empty);
-      const attempt=(s.t.webRetries || 0)+1;
-      if(attempt>3 || Date.now()>=networkDeadline)throw Error('听写页重试后仍未成功，请检查网络。');
+      const attempt=++attempts;
+      if(attempt>3)throw Error('听写页重试后仍未成功，请检查网络。');
       await networkNotice(s,'转写失败，正在原页重试（'+attempt+'/3）…');
       await Promise.race([pause([800,2500,6000][attempt-1]),cancelSignal]);
       checkCancelled();
-      await waitOnline(s,networkDeadline);
+      await waitOnline(s,Date.now()+OUTAGE_MS);
       checkCancelled();
       if(await page(s,'click','retry',selectors,s.backendUserEdits)){
-        s.t.webRetries=attempt;
+        s.t.webRetries=(s.t.webRetries || 0)+1;
         await networkNotice(s,'正在等待网页返回文字…');
       }
       emptySince=0;
       deadline=Date.now()+TRANSCRIBE_TIMEOUT_MS;
-      st=await waitFor(s,selectors,traced,TRANSCRIBE_TIMEOUT_MS,timeout);
+      st=await awaitResult();
     }
+    confirmed();
     mark(s,'text');
     let readySince=Date.now();
+    deadline=Math.max(deadline,readySince+STABLE_MS+READY_STABLE_MS);
     // An immediate continuation of the last result can be a late edit from that recording.
     // Give only this candidate extra time. A fresh edit returns to the normal stability window.
     let possibleTail;
@@ -966,12 +964,49 @@ export function createLane(number,host){
       const waitMs=Math.max(READY_STABLE_MS-(Date.now()-readySince),stableMs-(Date.now()-lastTextChangedAt),1);
       const next=await nextState(s,selectors,st,Math.min(waitMs,deadline-Date.now()));
       if(!next){if(Date.now()>=deadline)throw Error(timeout);break;}
-      traced(next);
-      st=ready(next)?next:await waitFor(s,selectors,traced,deadline-Date.now(),timeout,{initial:next});
+      st=await awaitResult(next);
       if(!ready(st))throw Error(empty);
       readySince=Date.now();
     }
     if(st.text===possibleTail)throw Error('听写页疑似补写了上一段，已保留原文，请检查听写页。');
+    return st;
+  }
+
+  async function finish(s,keyAt,reason){
+    activeSession=s;
+    clearTimeout(limitTimer);
+    const {selectors}=await settings();
+    if(!s.t.stopKey)mark(s,'stopKey',keyAt);
+    // If the network is already down, don't submit a doomed request or record
+    // minutes of silence. Only rewind an explicitly unsubmitted local recording.
+    if(s.mic && s.desktopId && s.t.inputAudio && navigator.onLine===false){
+      if(s.t.offlineReplay)throw Error('网络再次中断，请恢复后重试。');
+      await chrome.alarms.clear(watchdog(s.id));
+      await page(s,'click','cancel',selectors);
+      await waitFor(s,selectors,st=>st.start && !st.cancel && !st.finish,3000,'未确认网页已停录。');
+      s.clickedStart=false;
+      s.phase='waiting';
+      s.t.offlineReplay=true;
+      await save(s);
+      await publishStatus('transcribing','已停录，等待网络恢复。',true,{detail:'已停录，等待网络恢复…'});
+      await waitOnline(s,Date.now()+OUTAGE_MS);
+      checkCancelled();
+      const replay=await host.request({type:'replay-audio',sessionId:s.desktopId});
+      checkCancelled();
+      if(!replay.ok)throw Error('无法重新接入录音，请稍后重试。');
+      s.mic=replay.mic;
+      s.phase='starting';
+      await beginRecording(s,{selectors});
+      return;
+    }
+    s.phase='transcribing';
+    // Stop the recording first: everything else can happen while ChatGPT transcribes.
+    const clicking=page(s,'click','finish',selectors,s.backendUserEdits).then(()=>mark(s,'finishClick'));
+    const detail=reason==='limit'?`已到 ${Math.round(s.limitMs/60000)} 分钟上限，自动结束并转写`:
+      editorHint(s);
+    if(reason)(s.t??={}).autoFinish=reason;
+    await Promise.all([chrome.alarms.clear(watchdog(s.id)),save(s),clicking.then(()=>publishStatus('transcribing','正在等待 ChatGPT 返回文字，F8 可以取消。',true,{detail})),badge('…'),toast(s,'ChatGPT 正在转写…')]);
+    const st=await awaitTranscript(s,selectors);
     mark(s,'stable');
     const transcript=st.text;
     if(cancelRequested)throw Error('听写已取消。');

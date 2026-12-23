@@ -70,7 +70,7 @@ python3 tests/integration/launch/run-launch-chrome.py
 python3 tests/integration/install-lifecycle.py --dependency-venv /path/to/dependency/venv
 ```
 
-需 Xephyr 和包含运行依赖的虚拟环境。使用临时 HOME、独立 socket 和嵌套 X 会话，真实检查首次安装、重复安装、更新、启动失败回退和卸载。只复用依赖文件，不使用用户的设置或服务；这不等同于从零安装系统依赖的全新 Ubuntu 虚拟机测试。
+需要 Xvfb、Chrome、Node、GTK 和包含运行依赖的 Python 环境。自动检查会在依赖齐全时调用此测试。测试使用临时 HOME、独立 socket 和虚拟桌面，验证自定义路径、重复安装、移动源码后更新、失败回退、桌面自启动、真实 Chrome 连接与卸载保留设置。临时 Chrome 配置不会登录 ChatGPT。测试复用 Python 依赖，不包括从零安装系统包。
 
 ## 真实页面适配器
 

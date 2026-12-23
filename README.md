@@ -95,10 +95,12 @@ cd dictate
 sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core xclip pipewire-bin
 ```
 
-1. Chrome 打开 `chrome://extensions`，开启开发者模式，选择“加载已解压的扩展程序”，加载 `dictate/extension` 文件夹。
-2. 复制该扩展的 ID，执行 `python3 scripts/dictate.py install --extension-id YOUR_EXTENSION_ID`。这一步安装到当前用户，无需 sudo。
+1. 在项目根目录运行 `python3 scripts/dictate.py doctor`，处理必需的依赖后运行 `python3 scripts/dictate.py install`。安装器会打印独立的扩展目录和 ID。
+2. 在 `chrome://extensions` 开启开发者模式，选择“加载已解压的扩展程序”，粘贴安装器打印的目录。旧版用户先停用从源码加载的扩展，切换后重新授权常用网站。
 3. 确认 Chrome 里已登录 ChatGPT，并在 chatgpt.com 手动试一次听写以授权麦克风。之后第一次按 F9 会自动在后台打开专用页，无需在扩展面板绑定。
 4. 点击目标输入框，按 F9 讲话，再按 F9 等待文字填入。听写进行中按 F8 取消；自动插入失败后按 F8 重试。
+
+装好后可移动或删除源码与解压目录。运行 `dictate paths` 查看生效路径，运行 `dictate status` 检查连接。支持 XDG 目录及自定义安装位置。
 
 完整的安装、更新、卸载步骤见 [安装说明](docs/INSTALL.md)。常见故障见 [排障说明](docs/TROUBLESHOOTING.md)。
 

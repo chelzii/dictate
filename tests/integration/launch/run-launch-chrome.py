@@ -9,7 +9,6 @@ DevTools protocol right after the daemon has started Chrome (standing in for an 
 import json
 import shlex
 import tempfile
-import hashlib
 import os
 import subprocess
 import sys
@@ -18,7 +17,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-EXTENSION = ROOT / "extension"
+sys.path.insert(0, str(ROOT / 'native'))
+from dictate.config import GTK_PYTHON, HOST_NAME, INSTALL
+from dictate.install import extension_id
+
+EXTENSION = ROOT / 'extension'
 for deps in [ROOT / 'tests/.deps']:
     if deps.is_dir():
         sys.path.insert(0, str(deps))
@@ -34,8 +37,7 @@ for p in [PROFILE / 'NativeMessagingHosts', CACHE, CONFIG]:
 (CONFIG / 'chatgpt-dictation/settings.json').write_text('{"instantMic":false}')
 DISPLAY = ':' + str(next(n for n in range(7, 60) if not Path(f'/tmp/.X{n}-lock').exists()))
 PORT = '9333'
-EXTENSION_ID = os.environ.get('DICTATION_EXTENSION_ID') or hashlib.sha256(str(EXTENSION).encode()).hexdigest()[:32].translate(str.maketrans('0123456789abcdef', 'abcdefghijklmnop'))
-INSTALL = Path.home() / '.local/share/chatgpt-dictation'
+EXTENSION_ID = extension_id(EXTENSION)
 env = dict(os.environ, PYTHONPATH=str(ROOT / 'native'), DISPLAY=DISPLAY, DICTATION_SOCKET=str(WORK / 'daemon.sock'), XDG_CACHE_HOME=str(CACHE),
            XDG_CONFIG_HOME=str(CONFIG), DICTATION_CHROME_PROFILE=str(PROFILE),
            DICTATION_CHROME_COMMAND=json.dumps([
@@ -43,10 +45,10 @@ env = dict(os.environ, PYTHONPATH=str(ROOT / 'native'), DISPLAY=DISPLAY, DICTATI
                '--no-first-run', '--no-default-browser-check', f'--remote-debugging-port={PORT}',
                '--enable-unsafe-extension-debugging']))
 bridge = WORK / 'bridge'
-bridge.write_text('#!/bin/sh\nexport PYTHONPATH=' + shlex.quote(str(ROOT / 'native')) + '\nexec /usr/bin/python3 -m dictate.bridge\n')
+bridge.write_text('#!/bin/sh\nexport PYTHONPATH=' + shlex.quote(str(ROOT / 'native')) + '\nexec ' + shlex.quote(GTK_PYTHON) + ' -m dictate.bridge\n')
 bridge.chmod(0o755)
-(PROFILE / 'NativeMessagingHosts/com.chelizi.chatgpt_dictation.json').write_text(json.dumps({
-    'name': 'com.chelizi.chatgpt_dictation', 'description': 'test', 'path': str(bridge), 'type': 'stdio',
+(PROFILE / f'NativeMessagingHosts/{HOST_NAME}.json').write_text(json.dumps({
+    'name': HOST_NAME, 'description': 'test', 'path': str(bridge), 'type': 'stdio',
     'allowed_origins': [f'chrome-extension://{EXTENSION_ID}/']}))
 procs = []
 
@@ -106,7 +108,7 @@ try:
     procs.append(subprocess.Popen([str(INSTALL / 'venv/bin/python'), '-m', 'dictate.daemon'], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     wait_for(lambda: status().get('pid'), 10)
-    procs.append(subprocess.Popen(['/usr/bin/python3', str(ROOT / 'tests/manual/real/desktop-fixture.py')], env=env,
+    procs.append(subprocess.Popen([GTK_PYTHON, ROOT / 'tests/manual/real/desktop-fixture.py', WORK / 'output.json'], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
     time.sleep(2)
     D = display.Display(DISPLAY)

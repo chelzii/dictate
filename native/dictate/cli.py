@@ -10,7 +10,8 @@ def main(argv=None):
     commands = parser.add_subparsers(dest='command', required=True)
     for name in ['doctor', 'status']:
         commands.add_parser(name).add_argument('--json', action='store_true')
-    commands.add_parser('install').add_argument('--extension-id', required=True)
+    commands.add_parser('paths', help='显示当前安装路径和预期的 Chrome 扩展 ID')
+    commands.add_parser('install', help='安装服务和独立的 Chrome 扩展目录')
     commands.add_parser('update').add_argument('--source', required=True, help='克隆仓库或解压发布包的根目录')
     commands.add_parser('uninstall')
     args = parser.parse_args(argv)
@@ -29,15 +30,13 @@ def main(argv=None):
                 print(json.dumps(data.get('service', data), ensure_ascii=False))
             return 0 if args.command == 'status' or data['ok'] else 1
         from . import install
-        if args.command == 'install':
-            install.install(args.extension_id)
+        if args.command == 'paths':
+            print(json.dumps(install.paths(), indent=2, ensure_ascii=False))
+        elif args.command == 'install':
+            install.install()
         elif args.command == 'update':
             from pathlib import Path
-            source = Path(args.source).resolve() / 'native/dictate'
-            if not (source / 'daemon.py').is_file():
-                raise ValueError('source 不是 dictate 项目或发布包根目录。')
-            install.SOURCE = source
-            install.update()
+            install.update(Path(args.source).expanduser().resolve())
         else:
             install.uninstall()
         return 0

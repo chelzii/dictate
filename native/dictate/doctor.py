@@ -5,7 +5,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from .config import CACHE, INSTALL, SOCKET_PATH
+from .config import CACHE, CHROME_COMMAND, GTK_PYTHON, INSTALL, SOCKET_PATH
 
 
 def installed_status():
@@ -30,15 +30,15 @@ def environment_checks():
     session = os.environ.get('XDG_SESSION_TYPE', '')
     add('X11 desktop', bool(os.environ.get('DISPLAY')) and session != 'wayland', True,
         '需要 X11 桌面终端；Wayland 暂不支持。')
-    for command in ['google-chrome', 'xclip']:
+    for command in [CHROME_COMMAND[0], 'xclip']:
         add(command, shutil.which(command), True, f'请安装 {command}。')
     add('Python venv', importlib.util.find_spec('venv') is not None, True, '请安装 python3-venv。')
     try:
-        gtk = subprocess.run(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk"], capture_output=True, timeout=10).returncode == 0
+        gtk = subprocess.run([GTK_PYTHON, '-c', "import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk"], capture_output=True, timeout=10).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         gtk = False
-    add('GTK3 / PyGObject', gtk, True, '请安装 python3-gi gir1.2-gtk-3.0。')
-    atspi = gtk and subprocess.run(['/usr/bin/python3', '-c',
+    add('GTK3 / PyGObject', gtk, True, f'请为 {GTK_PYTHON} 安装 python3-gi gir1.2-gtk-3.0，或设置 DICTATION_GTK_PYTHON。')
+    atspi = gtk and subprocess.run([GTK_PYTHON, '-c',
         "import gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi"],
         capture_output=True).returncode == 0
     add('AT-SPI', atspi, False, '桌面后台回填需要 at-spi2-core 和 gir1.2-atspi-2.0。')

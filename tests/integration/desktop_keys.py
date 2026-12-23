@@ -16,6 +16,7 @@ def probe(root, screen):
     os.environ.update(DISPLAY=screen, GDK_BACKEND='x11', XDG_CONFIG_HOME=str(root / 'conf'), XDG_CACHE_HOME=str(root / 'cache'), PYTHONPATH=str(repo / 'native'))
     sys.path.insert(0, os.environ['PYTHONPATH'])
     from dictate.daemon import Daemon
+    from dictate.config import GTK_PYTHON
     d = Daemon()
     d.settings.update(instantMic=False, sounds=False)
     d.command = Mock()
@@ -55,8 +56,8 @@ def probe(root, screen):
         wins = []
         for i in range(2):
             title = 'fixture-' + str(i)
-            script = (repo / 'tests/manual/real/desktop-fixture.py').read_text().replace('后台听写桌面验收', title).replace('/tmp/dictation-desktop-fixture.json', str(root / f'w{i}.json'))
-            ps.append(subprocess.Popen(['/usr/bin/python3', '-c', script]))
+            ps.append(subprocess.Popen([GTK_PYTHON, repo / 'tests/manual/real/desktop-fixture.py',
+                                        root / f'w{i}.json', title]))
             # A fresh runner may still be building font caches on the first GTK launch.
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:

@@ -3,6 +3,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -14,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def check(screen, cache):
+    sys.path.insert(0, str(ROOT / 'native'))
+    from dictate.config import GTK_PYTHON
     env = dict(os.environ, DISPLAY=screen, GDK_BACKEND='x11', GDK_SCALE='1',
                XDG_CACHE_HOME=str(cache), PYTHONPATH=str(ROOT / 'native'))
     hud = cache / 'chatgpt-dictation/hud-status.json'
@@ -26,7 +29,7 @@ def check(screen, cache):
 
     def launch():
         hud.unlink(missing_ok=True)
-        proc = subprocess.Popen(['/usr/bin/python3', '-m', 'dictate.overlay'], env=env,
+        proc = subprocess.Popen([GTK_PYTHON, '-m', 'dictate.overlay'], env=env,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
@@ -89,7 +92,7 @@ def check(screen, cache):
         return g.x, g.y
 
     # Activate the actual GTK menu entries by id without relying on theme pixel sizes.
-    subprocess.run(['/usr/bin/python3', '-c', """
+    subprocess.run([GTK_PYTHON, '-c', """
 from dictate import overlay
 actions = []
 overlay.send = actions.append

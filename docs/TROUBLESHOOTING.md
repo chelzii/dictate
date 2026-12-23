@@ -46,7 +46,7 @@
 | F9 没反应 | 确认使用 X11，并已执行安装器；运行 doctor/status 并检查桌面自启动项，确认其他软件没有占用 F9。无桌面环境的安装不会立即启动服务。 |
 | 一直显示启动 | Chrome 必须已安装，扩展应已加载；核对实际扩展 ID 与 Native Messaging 配置，重新执行安装并重新加载扩展。 |
 | 提示登录或页面未就绪 | 点击悬浮窗打开专用 ChatGPT 页，登录并手动听写一次授权麦克风。 |
-| 扩展一直“正在重新加载”或出现两个同名扩展 | 加载目录被替换为符号链接会改变扩展 ID。移除两个扩展，重新加载 `extension/`，再用新 ID 执行 `install --extension-id`。 |
+| 扩展一直“正在重新加载”或出现两个同名扩展 | 用 `dictate paths` 核对 `extension` 和 `extensionId`。停用旧扩展，从安装目录加载，确认 `dictate status` 已连接后再移除旧扩展。 |
 | 登录失效或找不到按钮 | 点击错误悬浮窗打开专用页面，先确认网页能手动听写；如网页布局变化，需要修复选择器。 |
 | 没有检测到声音 | 检查系统输入设备和 ChatGPT 的麦克风权限；音量条还依赖 PipeWire/pulsectl，没有音量条不一定代表录音失败。 |
 | 草稿未清空 | 保留原稿并优先查找可复用的空闲专用页。没有可用页时，右键打开听写页处理草稿，选好目标后重试。 |
@@ -64,7 +64,7 @@
 
 ## 诊断
 
-先运行 `python3 scripts/dictate.py doctor` 和 `python3 scripts/dictate.py status`。缺少桌面会话时请从 X11 桌面终端执行。
+从已安装的命令运行 `dictate paths`、`dictate doctor` 和 `dictate status`。以下示例使用默认目录，自定义安装请以 `paths` 输出为准。缺少桌面会话时请从 X11 桌面终端执行。
 
 计时日志中的 `networkIssue` 会区分浏览器离线（`offline`）和站点暂不可达（`unreachable`）。`networkWaitMs` 是提交后因连接异常额外等待的毫秒数，`offlineMs` 记录接入或重放前的等待，`webRetries` 统计网页听写重试次数。仅凭这些字段无法定位具体哪一段网络出了问题。
 

@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Movable dictation status capsule; it never accepts keyboard focus.
 
 Input (JSON lines on stdin, from daemon.py):
@@ -13,14 +13,13 @@ import json
 import os
 import sys
 import time
-from pathlib import Path
+from .config import CACHE
 
 import gi
 gi.require_version('Gtk', '3.0')
 gi.require_version('Gdk', '3.0')
 from gi.repository import Gdk, GLib, Gtk
 
-CACHE = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home() / '.cache'))) / 'chatgpt-dictation'
 CACHE.mkdir(parents=True, exist_ok=True)
 HUD_STATE = CACHE / 'hud-status.json'
 POSITION_FILE = CACHE / 'floating-position.json'

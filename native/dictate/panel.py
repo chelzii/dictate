@@ -2,7 +2,7 @@
 import json
 import os
 import subprocess
-from .config import CACHE
+from .config import CACHE, GTK_PYTHON
 from .protocol import Lines
 
 
@@ -21,7 +21,7 @@ class Panel:
             self.close()
             with (CACHE / 'hud-errors.log').open('a') as log:
                 self.proc = subprocess.Popen(
-                    ['/usr/bin/python3', '-m', 'dictate.overlay'], stdin=subprocess.PIPE,
+                    [GTK_PYTHON, '-m', 'dictate.overlay'], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=log, bufsize=0)
             os.set_blocking(self.proc.stdin.fileno(), False)
             self.lines = Lines()

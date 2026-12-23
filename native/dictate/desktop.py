@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from .config import GTK_PYTHON
 
 
 class DesktopEditor:
@@ -18,7 +19,7 @@ class DesktopEditor:
         self.pid = pid
         self.updates = []
         self.proc = subprocess.Popen(
-            ['/usr/bin/python3', '-m', 'dictate.desktop', str(pid), 'wechat' if wechat else 'desktop'],
+            [GTK_PYTHON, '-m', 'dictate.desktop', str(pid), 'wechat' if wechat else 'desktop'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
 
     @classmethod

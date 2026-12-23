@@ -2,7 +2,7 @@
 
 Known Mandarin speech is fed through a temporary virtual microphone; the ChatGPT
 transcription itself is never mocked. Test-only Python dependencies (python-xlib,
-pulsectl, pillow) are looked up in tests/.deps, or /tmp/dictation-real-test-deps:
+pulsectl, pillow) are looked up in tests/.deps:
     pip install --target tests/.deps python-xlib pulsectl pillow
 """
 import json
@@ -10,10 +10,14 @@ import os
 import subprocess
 import sys
 import time
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[2] / 'native'))
+from dictate.config import CACHE, CHROME_COMMAND, CONFIG, GTK_PYTHON, RUNTIME
+
 for deps in [HERE.parents[1] / '.deps']:
     if deps.is_dir():
         sys.path.insert(0, str(deps))
@@ -22,14 +26,13 @@ import pulsectl  # noqa: E402
 from Xlib import X, XK, display, protocol  # noqa: E402
 from Xlib.ext import xtest  # noqa: E402
 
-UID = os.getuid()
-ENV = dict(os.environ, XDG_RUNTIME_DIR=f'/run/user/{UID}')
-PULSE = f'unix:/run/user/{UID}/pulse/native'
-CACHE = Path.home() / '.cache/chatgpt-dictation'
-SPEECH = Path(os.environ.get('DICTATION_TEST_SPEECH', '/tmp/dictation-real-test-zh.wav'))
+ENV = dict(os.environ)
+PULSE = os.environ.get('PULSE_SERVER') or f'unix:{RUNTIME}/pulse/native'
+SPEECH = Path(os.environ.get('DICTATION_TEST_SPEECH') or Path(tempfile.gettempdir()) / 'dictation-real-test-zh.wav')
 EXPECTED = ['今天', '下午', '开会', '提前', '准备', '会议', '资料']
-DESKTOP_FIXTURE = Path('/tmp/dictation-desktop-fixture.json')
-BROWSER_FIXTURE = Path('/tmp/dictation-browser-fixture.json')
+FIXTURES = tempfile.TemporaryDirectory(prefix='dictate-fixtures-')
+DESKTOP_FIXTURE = Path(FIXTURES.name) / 'desktop.json'
+BROWSER_FIXTURE = Path(FIXTURES.name) / 'browser.json'
 
 D = display.Display()
 root = D.screen().root
@@ -158,13 +161,13 @@ def screenshot(w, path, pad=0):
 @contextmanager
 def fixtures(browser=False):
     """The GTK desktop input window (and optionally the local browser page)."""
-    procs = [subprocess.Popen(['/usr/bin/python3', str(HERE / 'desktop-fixture.py')],
+    procs = [subprocess.Popen([GTK_PYTHON, HERE / 'desktop-fixture.py', DESKTOP_FIXTURE],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
     if browser:
-        procs.append(subprocess.Popen(['/usr/bin/python3', '-I', str(HERE / 'browser-fixture.py')],
+        procs.append(subprocess.Popen([GTK_PYTHON, '-I', HERE / 'browser-fixture.py', BROWSER_FIXTURE],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         time.sleep(1)
-        subprocess.Popen(['google-chrome', '--new-window', 'http://127.0.0.1:18769/'],
+        subprocess.Popen([CHROME_COMMAND[0], '--new-window', 'http://127.0.0.1:18769/'],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     wait_for(lambda: any('后台听写桌面验收' in t for _, t, _ in windows()), 10)
     if browser:
@@ -230,7 +233,7 @@ def finish_and_wait(timeout=60):
 
 def restart_daemon(**settings):
     """Apply settings.json changes: stop the daemon; the extension's bridge restarts it on reconnect."""
-    path = Path.home() / '.config/chatgpt-dictation/settings.json'
+    path = CONFIG / 'settings.json'
     data = json.loads(path.read_text())
     for k, v in settings.items():
         if v is None:

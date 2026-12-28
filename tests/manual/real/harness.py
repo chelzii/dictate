@@ -16,7 +16,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[2] / 'native'))
-from dictate.config import CACHE, CHROME_COMMAND, CONFIG, GTK_PYTHON, RUNTIME
+from dictate.platforms.linux.paths import CACHE, CHROME_COMMAND, CONFIG, GTK_PYTHON, RUNTIME
 
 for deps in [HERE.parents[1] / '.deps']:
     if deps.is_dir():

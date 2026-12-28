@@ -1,4 +1,4 @@
-import {createLane, SESSION_KEY} from './lane.js';
+import {createLane, SESSION_KEY} from './session.js';
 import {DictationQueue} from './queue.js';
 
 let closeRequested=false, sleepOperation, configuredLimitMs=0;

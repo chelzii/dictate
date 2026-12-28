@@ -18,25 +18,23 @@ flowchart LR
     T --> I
 ```
 
-## 目录
+## 目录与依赖方向
 
-- extension/background/index.js 处理共享的本机连接、扩展面板和命令分发。
-- extension/background/queue.js 在按键时绑定目标，按输入框和页面可用性调度任务。
-- extension/background/connection.js 在两个页面间共享站点可达性检查和退避时间。
-- extension/background/lane.js 管理单个专用页面的录音、网络恢复、转写、校验和清理。
-- extension/content/：ChatGPT 页面适配及网页插入保护。
-- extension/popup/：扩展初始化与诊断面板。
-- native/dictate/daemon.py：单事件循环与会话协调。
-- native/dictate/hotkeys.py：按键默认值及目标焦点规则。
-- native/dictate/desktop.py：按次启动的桌面 AT-SPI 绑定与回填辅助进程。
-- native/dictate/clipboard.py：纯文本剪贴板访问。
-- native/dictate/audio.py：F9 触发的系统麦克风采集、内存队列、临时 PipeWire 输入源及传统模式音量检测。
-- native/dictate/panel.py、overlay.py：悬浮窗进程及 GTK UI。
-- native/dictate/config.py：共享运行路径和默认配置。
-- native/dictate/protocol.py、bridge.py：JSON 行和 Chrome 长度前缀消息。
-- native/dictate/install.py、doctor.py、cli.py：安装事务、只读诊断和命令。
-- scripts/：源码与发行包入口及开发检查。
-- tests/unit、integration、manual：纯逻辑、模拟网页、真实桌面验收。
+| 模块 | 责任 |
+| --- | --- |
+| `native/dictate/cli.py`、`daemon.py`、`install.py` | 命令行、服务入口和安装包校验 |
+| `native/dictate/core/` | `controller.py` 协调生命周期，`session.py` 保存单段状态，`audio.py` 管理 PCM 和质量指标，`recovery.py` 管理容量和历史，`delivery.py` 处理写入回执，`diagnostics.py` 管理日志 |
+| `native/dictate/platforms/` | 入口选择实现，`interfaces.py` 定义录音、编辑器和系统操作的契约 |
+| `native/dictate/platforms/linux/` | X11 事件循环、热键、剪贴板、PipeWire、GTK、AT-SPI、Unix socket、安装与环境检查 |
+| `native/dictate/devices/`、`platforms/linux/apps/` | 设备处理与桌面应用的额外校验，分别包含 reSpeaker 和微信 |
+| `native/dictate/ipc/protocol.py` | Native Messaging 消息分帧与 JSON 行解析 |
+| `extension/background/` | `index.js` 接收命令，`queue.js` 调度，`session.js` 协调单路会话，`backend.js` 管理专用页，`recording.js` 接入麦克风，`transcription.js` 确认转写，`targets.js` 绑定和验证目标，`connection.js` 与 `timing.js` 管理网络检查和时限 |
+| `extension/content/`、`extension/popup/` | ChatGPT 页面适配、目标页操作与扩展面板 |
+| `tests/unit/`、`tests/integration/`、`tests/manual/` | 核心和平台单测、隔离集成、需人工协作的验收 |
+
+新增系统时由平台实现驱动同一个控制器。核心只依赖通用接口，扩展无需识别操作系统。详见 [平台接入](PLATFORMS.md) 和 [通信协议](PROTOCOL.md)。
+
+## 目标与任务
 
 F9 开始时记录 X11 目标。在已授权网页中，扩展通过标签 ID 和文档 ID 绑定编辑器，原文、网址和选区仅保留在目标文档的扩展隔离环境中。回填校验文档、网址、导航记录、控件及其祖先上的会话标识和原始内容。标识只在目标页比较。网页在核验时收到真实输入事件，且仍完整保留写入后的全部内容时允许通过，但不自动调整后续选区。仅移动光标、失焦或切换标签页不影响原位置。焦点和选区都匹配时使用浏览器原生编辑。否则普通控件使用 setRangeText，富文本通过保存的静态选区直接更新原节点，不改动当前页面的全局选区，不经过系统剪贴板。桌面软件按 X11 窗口的进程号寻找原控件，绑定工作与收音并行。GTK 短暂丢失窗口活动标记时，仅在能唯一确定窗口时继续。桌面回填核对控件、上下文和原文，微信额外核对输入框名称及选中会话标识。已进入桌面绑定流程的任务即使绑定失败也不会对当前焦点补发 Ctrl+V。自动回填仅使用已绑定的目标。网页与桌面分别在写入后约 160 和 150 毫秒复核。未绑定或复核失败则保留文字，只有用户主动按 F8 时才在核对当前 X11 目标后模拟粘贴。待插入的正式结果独立按编号保留，普通历史保留最近 10 条。活动任务会预留恢复位置，待插入与活动任务合计最多 20 条。
 
@@ -62,6 +60,6 @@ F9 开始时记录 X11 目标。在已授权网页中，扩展通过标签 ID �
 
 优先使用当前绑定。绑定丢失或草稿阻塞时，按最近使用顺序检查最多 5 个扩展创建的标签和文档标识，只复用同一文档、后台空闲且无手动编辑的页面。扩展重载后只恢复标识匹配的原文档，重新检查空闲状态和草稿，不搜索用户的其他聊天页面。开始网页录音前撤销空闲标记，清稿成功或确认取消录音后重新记录。录音操作绑定文档编号。导航错误在原标签中重试，离线事件和定时复查共同判断连接恢复。提交前已知离线时，先取消网页录音并确认停录，恢复后在同一会话内请求本机重放一次，沿用原输入框。已提交时只允许原文档里明确指向听写的重试按钮，最多 3 次。没有确认结果时避免自动重复上传。首次点击听写无响应时，若仍是同一空白后台首页，刷新原标签并重新接入一次。已提交却无文字时隔离旧文档，用户明确重试时可在已核验的专用标签中加载新文档。用户手动点击或按 F8 重试录音时，以新选中的输入框为目标，只启动虚拟输入，不采集实体麦克风。如未能绑定目标则先保留文字。
 
-Chrome 到 bridge 使用 4 字节小端长度前缀 JSON；bridge、daemon、panel 使用 UTF-8 JSON 行。协议沿用既有 desktop-command、状态、插入及菜单消息。进一步版本化与状态机契约测试列入后续路线图。
+Chrome 到 bridge 使用 4 字节本机字节序长度前缀 JSON。bridge、daemon、panel 使用 UTF-8 JSON 行。协议沿用既有 desktop-command、状态、插入及菜单消息。进一步版本化与状态机契约测试列入后续路线图。
 
 守护进程通过文件锁保证单实例。Chrome 新连接发来模式信息后才替换旧连接。浮窗管道和音频管道都使用非阻塞写入。菜单只传历史预览，复制时按记录编号在本机取全文。浮窗卡顿时只保留每类最新状态，已经部分写入的消息会先写完。

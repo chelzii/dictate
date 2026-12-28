@@ -13,6 +13,10 @@ python scripts/check.py
 
 GTK/PyGObject 使用系统 Python，由 Ubuntu apt 安装，不能仅通过项目虚拟环境替代。`python scripts/check.py` 运行单元测试、编译检查和隔离 Chrome 回归；无需 ChatGPT 账号或桌面权限。Chrome 需支持测试使用的调试扩展加载接口，当前已验收 Chrome 151。
 
+## 代码边界
+
+核心逻辑和协议测试可直接运行 `python scripts/check.py --core`。系统依赖放在相应的平台目录，额外的硬件与应用判断放在设备或应用模块。参考 [平台接入](docs/PLATFORMS.md)。涉及扩展与本机契约的变化请同步更新 [通信协议](docs/PROTOCOL.md)。新增源码先纳入 Git，再验证打包清单。
+
 ## 修改与提交
 
 - 一次提交聚焦一个功能或修复，说明触发场景、行为变化和验证范围。

@@ -4,6 +4,8 @@ import json
 import sys
 import subprocess
 
+from .platforms import load
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='dictate')
@@ -17,8 +19,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command in ['doctor', 'status']:
-            from .doctor import report, installed_status
-            data = report() if args.command == 'doctor' else installed_status()
+            doctor = load('doctor')
+            data = doctor.report() if args.command == 'doctor' else doctor.installed_status()
             if args.json:
                 print(json.dumps(data, ensure_ascii=False))
             else:
@@ -29,7 +31,7 @@ def main(argv=None):
                     print(data['next'])
                 print(json.dumps(data.get('service', data), ensure_ascii=False))
             return 0 if args.command == 'status' or data['ok'] else 1
-        from . import install
+        install = load('install')
         if args.command == 'paths':
             print(json.dumps(install.paths(), indent=2, ensure_ascii=False))
         elif args.command == 'install':

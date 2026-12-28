@@ -15,11 +15,4 @@ tests/manual/real/*.png
 tests/manual/real/legacy/
 dist/
 *.egg-info/
-# Local compatibility files for the previously loaded root extension only.
-/manifest.json
-/background.js
-/chatgpt-page.js
-/target.js
-/popup.html
-/popup.js
-/style.css
+.ruff_cache/

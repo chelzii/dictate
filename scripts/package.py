@@ -2,6 +2,7 @@
 """Build a stable release archive and checksum from a source whitelist."""
 import hashlib
 import json
+import subprocess
 import zipfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,9 +11,14 @@ ROOT = Path(__file__).resolve().parents[1]
 def build():
     version = json.loads((ROOT / 'extension/manifest.json').read_text())['version']
     files = [ROOT / name for name in ['README.md', 'LICENSE', 'CHANGELOG.md', 'CONTRIBUTING.md', 'SECURITY.md', 'pyproject.toml', 'VALIDATION.md']]
-    files += [p for directory in ['extension', 'native/dictate', 'docs'] for p in (ROOT / directory).rglob('*')
-              if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc']
-    files += [ROOT / 'scripts' / name for name in ['dictate.py', 'install.py']]
+    # Only stage version-controlled assets. A local .env, recording or debug file
+    # under an otherwise public directory must never slip into the release.
+    tracked = subprocess.check_output(
+        ['git', 'ls-files', '-z', '--', 'extension', 'native/dictate', 'docs'], cwd=ROOT)
+    files += [ROOT / name.decode('utf-8') for name in tracked.split(b'\0') if name]
+    files.append(ROOT / 'scripts/dictate.py')
+    if any(p.is_symlink() for p in files):
+        raise ValueError('Release inputs must be regular files')
     out = ROOT / 'dist' / f'dictate-{version}.zip'
     out.parent.mkdir(exist_ok=True)
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as archive:

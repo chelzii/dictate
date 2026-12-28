@@ -1,0 +1,221 @@
+"""GTK docking regression: private Xvfb display, cache, pointer and keyboard focus."""
+import json
+import os
+import select
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from Xlib import X, display
+from Xlib.ext import xtest
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def check(screen, cache):
+    sys.path.insert(0, str(ROOT / 'native'))
+    from dictate.platforms.linux.paths import GTK_PYTHON
+    env = dict(os.environ, DISPLAY=screen, GDK_BACKEND='x11', GDK_SCALE='1',
+               XDG_CACHE_HOME=str(cache), PYTHONPATH=str(ROOT / 'native'))
+    hud = cache / 'chatgpt-dictation/hud-status.json'
+    d = display.Display(screen)
+    root = d.screen().root
+    target = root.create_window(200, 200, 40, 40, 0, X.CopyFromParent)
+    target.map()
+    target.set_input_focus(X.RevertToParent, X.CurrentTime)
+    d.sync()
+
+    def launch():
+        hud.unlink(missing_ok=True)
+        proc = subprocess.Popen([GTK_PYTHON, '-m', 'dictate.platforms.linux.overlay'], env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(f'overlay exited during startup ({proc.returncode})')
+            if hud.exists() and json.loads(hud.read_text())['shown']:
+                time.sleep(.3)
+                for win in root.query_tree().children:
+                    title = win.get_full_property(d.intern_atom('_NET_WM_NAME'), X.AnyPropertyType)
+                    if title and bytes(title.value).decode() == '后台听写状态':
+                        return proc, win
+            time.sleep(.03)
+        proc.terminate()
+        raise AssertionError('overlay did not appear')
+
+    def update(phase, **fields):
+        print(json.dumps(dict(phase=phase, **fields)), file=proc.stdin, flush=True)
+        time.sleep(.3)
+
+    def drag(to=None):
+        g = win.get_geometry()
+        x, y = g.x + g.width // 2, g.y + g.height // 2
+        xtest.fake_input(d, X.MotionNotify, x=x, y=y)
+        xtest.fake_input(d, X.ButtonPress, 1)
+        d.sync()
+        if to:
+            for i in range(1, 6):
+                xtest.fake_input(d, X.MotionNotify, x=x + (to[0]-x)*i//5, y=y + (to[1]-y)*i//5)
+                d.sync()
+                time.sleep(.02)
+        xtest.fake_input(d, X.ButtonRelease, 1)
+        d.sync()
+        time.sleep(.35)
+
+    def verify(side, folded):
+        # The GTK state changes before X11 finishes resizing and positioning the window.
+        # Check focus throughout the transition, then assert the final geometry.
+        deadline = time.monotonic() + 2
+        while True:
+            assert d.get_input_focus().focus.id == target.id
+            try:
+                return verify_geometry(side, folded)
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.025)
+
+    def verify_geometry(side, folded):
+        state = json.loads(hud.read_text())
+        g = win.get_geometry()
+        assert state['edge'] == side and state['folded'] == folded, state
+        assert state['position'] == dict(x=g.x, y=g.y), (state, g)
+        assert g.x >= 0 and g.y >= 0 and g.x + g.width <= 1200 and g.y + g.height <= 800, g
+        if side:
+            assert dict(left=g.x, right=1200-g.x-g.width, top=g.y, bottom=800-g.y-g.height)[side] == 0, g
+        if folded:
+            assert (g.width, g.height) == ((12, 52) if side in ('left', 'right') else (52, 12)), g
+        else:
+            assert g.width >= 236, g
+        return g.x, g.y
+
+    # Activate the actual GTK menu entries by id without relying on theme pixel sizes.
+    subprocess.run([GTK_PYTHON, '-c', """
+from dictate.platforms.linux import overlay
+actions = []
+overlay.send = actions.append
+panel = overlay.Capsule()
+clips = [dict(id=k, at='10:00', seconds=32, reason='网络中断', busy=False) for k in ('second','first')]
+panel.on_message(dict(type='menu', clips=clips, history=[dict(id=42, at='10:00', text='样例', tag='candidate')]))
+assert not panel.menu.get_children()
+assert '2 段录音待重试' in panel.detail.get_text()
+panel.build_menu()
+items = panel.menu.get_children()
+panel.on_message(dict(type='menu', clips=[clips[0]], history=[]))
+assert '1 段录音待重试' in panel.detail.get_text()
+assert items == panel.menu.get_children()
+panel.on_message(dict(type='menu', full=True))
+panel.on_message(dict(phase='transcribing',canStart=True))
+assert 'F9' not in panel.hint.get_text() and '队列已满' in panel.detail.get_text()
+panel.on_message(dict(phase='transcribing',canStart=True,blocked=True))
+assert '未录音' in panel.detail.get_text()
+panel.on_message(dict(type='menu', full=False))
+assert 'F9' in panel.hint.get_text() and '队列已满' not in panel.detail.get_text()
+panel.on_message(dict(type='menu', tasks=[dict(id='b',stage='等待网络',keep=True)]))
+assert '保留录音' in panel.hint.get_text()
+panel.on_message(dict(type='menu', tasks=[]))
+assert '取消' in panel.hint.get_text()
+panel.on_message(dict(phase='error',retryAudio=True,fix='review-draft'))
+assert panel.fix == 'open-backend' and '查看听写页' in panel.hint.get_text()
+panel.on_message(dict(phase='error',retryAudio=True,fix='focus-target'))
+assert panel.fix is None and '切回目标框' in panel.hint.get_text()
+rows = items[0].get_submenu().get_children()
+rows[1].get_submenu().get_children()[0].activate()
+rows[0].get_submenu().get_children()[1].activate()
+items[2].get_submenu().get_children()[0].activate()
+assert actions == [{'action':'retry-audio','audioId':'first'},
+                   {'action':'discard-audio','audioId':'second'},
+                   {'action':'copy','id':42}], actions
+panel.on_message(dict(phase='idle'))
+panel.on_message(dict(type='menu', clips=[dict(clips[0],short=True)], pendingTextCount=1,
+                      history=[dict(id=53, at='12-28 10:00', text='待恢复', tag='pending')]))
+assert panel.grip.get_style_context().has_class('pending')
+assert '1 段文字待插入' in panel.detail.get_text() and '1 段录音待重试' in panel.detail.get_text()
+panel.build_menu()
+choices = {row.get_label():row.get_submenu() for row in panel.menu.get_children() if row.get_submenu()}
+assert '可能误触' in choices['待处理录音（1）'].get_children()[0].get_label()
+choices['标记文字已处理'].get_children()[0].activate()
+assert actions[-1] == {'action':'resolve-text','id':53}
+panel.on_message(dict(type='menu',nearLimit=True))
+assert panel.grip.get_style_context().has_class('full')
+panel.on_message(dict(type='menu'))
+assert not panel.grip.get_style_context().has_class('pending')
+assert not panel.grip.get_style_context().has_class('full')
+"""], env=env, check=True, timeout=15)
+    print('PASS GTK menu retries, deletes and copies the selected entries by id')
+    proc, win = launch()
+    try:
+        verify(None, False)
+        for side, point in [('left', (1, 400)), ('top', (500, 1)),
+                            ('right', (1199, 300)), ('bottom', (680, 799))]:
+            drag(point)
+            anchor = verify(side, True)
+            update('starting')
+            verify(side, False)
+            update('recording')
+            verify(side, False)
+            update('transcribing', detail='等待网页完成…')
+            verify(side, False)
+            update('done')
+            time.sleep(1.1)
+            assert verify(side, True) == anchor
+            print('PASS dock, expand, transcribe, retract and preserve focus:', side, flush=True)
+        proc.stdin.close()
+        proc.wait(timeout=3)
+        proc, win = launch()
+        assert verify('bottom', True) == anchor
+        drag()
+        verify('bottom', False)
+        time.sleep(3)
+        verify('bottom', True)
+        update('recording')
+        drag((1199, 350))
+        verify('right', False)
+        update('error', retryInsert=True, fix='copy', status='请点击输入框后按 F8 重试。')
+        verify('right', False)
+        update('done')
+        update('starting')
+        time.sleep(1)
+        verify('right', False)
+        update('cancelled')
+        time.sleep(1.1)
+        verify('right', True)
+        drag((640, 370))
+        verify(None, False)
+        assert 'edge' not in json.loads((hud.parent / 'floating-position.json').read_text())
+        print('PASS restart, click, redock during recording, retry, fast restart and undock')
+        update('error', retryAudio=True, audioId='audio-test', fix='open-backend', status='听写页未响应。')
+        drag()
+        assert select.select([proc.stdout], [], [], 2)[0], 'click was ignored'
+        assert json.loads(proc.stdout.readline()) == {'action':'retry-audio', 'audioId':'audio-test'}
+        assert d.get_input_focus().focus.id == target.id
+        update('idle')
+        print('PASS failed-audio click requests the right recording and keeps keyboard focus')
+        drag((145, 320))
+        verify('left', True)
+        update('idle', type='menu', settings={'autoHide': True})
+        assert not json.loads(hud.read_text())['shown']
+        update('starting')
+        verify('left', False)
+        update('idle', type='menu', settings={'autoHide': False})
+        update('idle')
+        verify('left', True)
+        print('PASS near-edge snap and optional hide')
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=3)
+        d.close()
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory, subprocess.Popen(
+            ['Xvfb', '-displayfd', '1', '-screen', '0', '1200x800x24', '-nolisten', 'tcp'],
+            stdout=subprocess.PIPE, text=True) as server:
+        try:
+            number = server.stdout.readline().strip()
+            assert number.isdigit()
+            check(':' + number, Path(directory))
+        finally:
+            server.terminate()

@@ -67,4 +67,4 @@ python3 scripts/dictate.py install
 
 ## 发布包
 
-在仓库根目录运行 `python3 scripts/package.py`，生成 `dist/dictate-X.Y.Z.zip` 和对应的 `.zip.sha256`。在下载目录运行 `sha256sum -c dictate-X.Y.Z.zip.sha256` 校验完整性。
+在 Git 仓库根目录运行 `python3 scripts/package.py`，生成 `dist/dictate-X.Y.Z.zip` 和对应的 `.zip.sha256`。在下载目录运行 `sha256sum -c dictate-X.Y.Z.zip.sha256` 校验完整性。构建时读取 Git 索引中的源码和文档清单，新增文件须先纳入版本管理。使用解压包安装无需 Git。

@@ -1,5 +1,11 @@
 # 测试说明
 
+## 无桌面核心检查
+
+在仓库根目录运行 `python scripts/check.py --core`。Python 3.10 及以上即可。检查脚本用 `-S` 禁用第三方包，验证版本、Native Messaging 主机名、消息分帧、收音质量、任务乱序返回、失败录音和平台导入边界。CI 在 Linux、macOS 和 Windows 上运行这一组检查。非 Linux 系统直接运行 `scripts/check.py` 也只执行这组检查。
+
+完整集成测试仍在 Linux X11 上进行。下面的测试都使用独立环境，真实在线验收章节另有说明。
+
 ## 异常恢复回归
 
 自动测试覆盖原地址替换导航记录、复用空输入框时切换会话标识、用户在核验期间继续输入、页面撤销已写文字、已打开麦克风但网页启动停滞，以及传送断开时与停录重叠。使用隔离 Chrome、模拟网页和虚拟音频，不访问真实聊天。另验证短录音保留、按字节计算容量、待插入文字跨历史滚动、按编号标记已处理、收缩把手提示和提示音进程回收。
@@ -20,7 +26,7 @@
 python scripts/check.py
 ```
 
-包括 Python 编译、单元测试和 `tests/integration/smoke.mjs`。需要 Google Chrome、Node 22+；不依赖真实 ChatGPT 账号。模拟页面覆盖开始/结束、插入、不发送聊天、取消、选区保护、contenteditable、录音上限和草稿保护。
+包括 Python 编译、单元测试和 `tests/integration/browser/smoke.mjs`。需要 Google Chrome、Node 22+；不依赖真实 ChatGPT 账号。模拟页面覆盖开始/结束、插入、不发送聊天、取消、选区保护、contenteditable、录音上限和草稿保护。
 
 单元测试还覆盖断线恢复、音量采样中断、关闭时清除排队命令、连续粘贴与剪贴板恢复、历史记录复制、安装回退和发布包。浏览器回归使用模拟本机端口检查迟到启动、跨段结果、输入保护、录音闹钟、切换标签及关闭时的草稿保护。CI 只运行隔离检查。
 
@@ -34,13 +40,13 @@ python scripts/check.py
 
 ## 桌面快捷键与浮窗
 
-安装 Xvfb、xclip 和系统 GTK 3 后，`scripts/check.py` 自动增加两项独立虚拟桌面测试。`python tests/integration/desktop_keys.py` 使用实际 GTK 输入框和 XTest 按键，模拟扩展交付结果，验证 F8 取消、长按 F9 和松手重试。没有桌面依赖时检查脚本会明确显示跳过。
+安装 Xvfb、xclip 和系统 GTK 3 后，`scripts/check.py` 自动增加两项独立虚拟桌面测试。`python tests/integration/desktop/desktop_keys.py` 使用实际 GTK 输入框和 XTest 按键，模拟扩展交付结果，验证 F8 取消、长按 F9 和松手重试。没有桌面依赖时检查脚本会明确显示跳过。
 
-桌面绑定测试需要 `dbus-run-session` 和 `gir1.2-atspi-2.0`。检查脚本会创建独立总线和临时运行目录。微信会话保护单元测试在 `tests/unit/test_desktop.py` 中，使用模拟控件，不会访问真实会话。浏览器重载测试只在临时配置中启用开发者模式，核对标签数量、文档标识、草稿保护和模拟闲置后的复用。
+桌面绑定测试需要 `dbus-run-session` 和 `gir1.2-atspi-2.0`。检查脚本会创建独立总线和临时运行目录。微信会话保护单元测试在 `tests/unit/platforms/linux/test_desktop.py` 中，使用模拟控件，不会访问真实会话。浏览器重载测试只在临时配置中启用开发者模式，核对标签数量、文档标识、草稿保护和模拟闲置后的复用。
 
 ### 浮窗贴边
 
-在已安装 python-xlib、系统 GTK3 和 Xvfb 的环境运行 `python tests/integration/docking.py`。测试使用独立虚拟屏幕和临时缓存，实际拖动 GTK 窗口，验证四边停靠、展开和收回、键盘焦点、重启恢复、重新拖动、错误重试与自动隐藏。无需登录或麦克风。
+在已安装 python-xlib、系统 GTK3 和 Xvfb 的环境运行 `python tests/integration/desktop/docking.py`。测试使用独立虚拟屏幕和临时缓存，实际拖动 GTK 窗口，验证四边停靠、展开和收回、键盘焦点、重启恢复、重新拖动、错误重试与自动隐藏。无需登录或麦克风。
 
 ## 真实在线验收
 
@@ -61,17 +67,17 @@ python3 tests/manual/real/run-acceptance.py
 ## Chrome 启动检查
 
 ```bash
-python3 tests/integration/launch/run-launch-chrome.py
+python3 tests/integration/browser/launch/run-launch-chrome.py
 ```
 
 另需 Xephyr、已安装本机服务和 tests/.deps。使用嵌套 X 会话、临时 Chrome 配置和独立 socket，通过调试接口加载 extension/，验证启动与重放按键。临时配置没有 ChatGPT 登录，不能据此证明真实冷启动转写。
 
-历史真实验收与本轮结果见 [VALIDATION.md](../VALIDATION.md) 和 [仓库检查](REPOSITORY-CHECKS.md)。
+历史真实验收及各次隔离测试的范围见 [VALIDATION.md](../VALIDATION.md) 和 [历史仓库检查](REPOSITORY-CHECKS.md)。
 
 ## 隔离安装生命周期
 
 ```bash
-python3 tests/integration/install-lifecycle.py --dependency-venv /path/to/dependency/venv
+python3 tests/integration/installation/install-lifecycle.py --dependency-venv /path/to/dependency/venv
 ```
 
 需要 Xvfb、Chrome、Node、GTK 和包含运行依赖的 Python 环境。自动检查会在依赖齐全时调用此测试。测试使用临时 HOME、独立 socket 和虚拟桌面，验证自定义路径、重复安装、移动源码后更新、失败回退、桌面自启动、真实 Chrome 连接与卸载保留设置。临时 Chrome 配置不会登录 ChatGPT。测试复用 Python 依赖，不包括从零安装系统包。

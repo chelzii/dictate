@@ -1,0 +1,74 @@
+.pet-kitty .k-all { animation: pet-breathe 3.2s ease-in-out infinite; }
+.pet-kitty .k-sq { transform-origin: 50% 100%; transition: transform .3s; }
+.pet-kitty .k-ear { transform-origin: 50% 100%; transition: transform .25s cubic-bezier(.3,1.5,.5,1); }
+.pet-kitty .k-tail { transform-origin: 0% 100%; transition: transform .25s; }
+.pet-kitty .k-face { transition: transform .35s; }
+.pet-kitty .k-blink { transform-origin: 50% 50%; animation: pet-blink 4.4s infinite; }
+.pet-kitty .k-look { transition: transform .3s; }
+
+/* idle: a loaf, tail tip twitching */
+.pet-kitty[data-phase=idle] :is(.k-sleep, .z) { display: inline; }
+.pet-kitty[data-phase=idle] .k-all { animation: pet-breathe 4.8s steps(10) infinite; }
+.pet-kitty[data-phase=idle] .k-sq { transform: scale(1.07, .9); }
+.pet-kitty[data-phase=idle] .k-tail { animation: k-tail-idle 3.4s steps(8) infinite; }
+.pet-kitty[data-phase=idle] .z { animation: pet-float-z 2.8s steps(8) infinite; }
+@keyframes k-tail-idle { 0%, 100% { transform: rotate(30deg); } 50% { transform: rotate(18deg); } }
+
+/* starting: big stretch and a yawn */
+.pet-kitty[data-phase=starting] :is(.k-sleep, .k-yawn) { display: inline; }
+.pet-kitty[data-phase=starting] .k-all { animation: k-stretch .7s ease-out; }
+@keyframes k-stretch { 0% { transform: scale(1.07, .9); } 45% { transform: scale(.86, 1.18); } 100% { transform: none; } }
+
+/* recording: big pupils, ears forward, tail swishing with the voice */
+.pet-kitty[data-phase=recording] :is(.k-big, .k-mouth) { display: inline; }
+.pet-kitty[data-phase=recording] .k-sq { transform: scale(calc(1 - var(--lv) * .04), calc(1 + var(--lv) * .09)); transition: none; }
+.pet-kitty[data-phase=recording] .k-ear { transition: none; }
+.pet-kitty[data-phase=recording] .k-ear-l { transform: rotate(calc(var(--lv) * 12deg)); }
+.pet-kitty[data-phase=recording] .k-ear-r { transform: rotate(calc(var(--lv) * -12deg)); }
+.pet-kitty[data-phase=recording] .k-tail { transform: rotate(calc(-6deg - var(--lv) * 38deg)); transition: none; }
+
+/* transcribing: plays with a yarn ball */
+.pet-kitty[data-phase=transcribing] :is(.k-open, .k-mouth, .k-yarn, .k-paw) { display: inline; }
+.pet-kitty[data-phase=transcribing] .k-look { animation: k-watch 1.3s ease-in-out infinite; }
+.pet-kitty[data-phase=transcribing] .k-roll { transform-origin: 50% 50%; animation: k-roll 1.3s ease-in-out infinite; }
+.pet-kitty[data-phase=transcribing] .k-paw { animation: k-bat 1.3s ease-in-out infinite; }
+.pet-kitty[data-phase=transcribing] .k-all { animation: k-lean 1.3s ease-in-out infinite; transform-origin: 50% 90%; }
+.pet-kitty[data-phase=transcribing] .k-tail { animation: k-tail-play .65s ease-in-out infinite alternate; }
+@keyframes k-watch { 0%, 100% { transform: translate(-2px, 1.6px); } 45% { transform: translate(-.6px, 1.8px); } }
+@keyframes k-roll { 0%, 100% { transform: none; } 35% { transform: translateX(-5px) rotate(-70deg); } 60% { transform: translateX(1px) rotate(15deg); } }
+@keyframes k-bat { 0%, 15%, 100% { transform: none; } 30% { transform: translate(-6px, -3px) rotate(-12deg); } 45% { transform: none; } }
+@keyframes k-lean { 0%, 100% { transform: rotate(-3deg); } 30% { transform: rotate(-7deg); } }
+@keyframes k-tail-play { from { transform: rotate(-20deg); } to { transform: rotate(6deg); } }
+
+/* done / copied: purrs, tail up, a heart pops */
+.pet-kitty:is([data-phase=done], [data-phase=copied]) :is(.k-happy, .k-mouth, .k-purr) { display: inline; }
+.pet-kitty:is([data-phase=done], [data-phase=copied]) .k-all { animation: k-purr .09s linear infinite; }
+.pet-kitty:is([data-phase=done], [data-phase=copied]) .k-tail { transform: rotate(-30deg); animation: k-tail-up .4s ease-in-out infinite alternate; }
+.pet-kitty:is([data-phase=done], [data-phase=copied]) .k-purr { animation: k-purr-lines .5s ease-in-out infinite alternate; }
+.pet-kitty[data-phase=done] .k-heart { display: inline; animation: k-heart 1.4s ease-out both; }
+@keyframes k-purr { 50% { transform: translateX(.6px); } }
+@keyframes k-tail-up { from { transform: rotate(-34deg); } to { transform: rotate(-22deg); } }
+@keyframes k-purr-lines { from { opacity: .3; } to { opacity: 1; } }
+@keyframes k-heart { 0% { transform: translateY(6px) scale(0); opacity: 0; } 30% { transform: translateY(0) scale(1.15); opacity: 1; } 100% { transform: translateY(-10px) scale(1); opacity: 0; } }
+
+/* cancelled: airplane ears, looks away unimpressed */
+.pet-kitty[data-phase=cancelled] :is(.k-meh, .k-dots) { display: inline; }
+.pet-kitty[data-phase=cancelled] .k-all { animation: none; }
+.pet-kitty[data-phase=cancelled] .k-ear-l { transform: translateY(3px) rotate(-40deg); }
+.pet-kitty[data-phase=cancelled] .k-ear-r { transform: translateY(3px) rotate(40deg); }
+.pet-kitty[data-phase=cancelled] .k-face { transform: translateX(-4px); }
+.pet-kitty[data-phase=cancelled] .k-tail { transform: rotate(48deg); }
+.pet-kitty[data-phase=cancelled] .k-dots circle { animation: pet-pop-in .4s ease-out both; transform-origin: center; }
+.pet-kitty[data-phase=cancelled] .k-dots circle:nth-child(2) { animation-delay: .25s; }
+.pet-kitty[data-phase=cancelled] .k-dots circle:nth-child(3) { animation-delay: .5s; }
+
+/* error: fur puffs up, tail bristles */
+.pet-kitty[data-phase=error] :is(.k-wide, .k-o, .k-fur, .k-sweat) { display: inline; }
+.pet-kitty[data-phase=error] .k-fur { transform-origin: 50% 50%; animation: k-bristle .5s ease-in-out infinite alternate; }
+.pet-kitty[data-phase=error] .k-tail { transform: rotate(-32deg) scale(1.3); }
+.pet-kitty[data-phase=error] .k-ear-l { transform: rotate(-10deg); }
+.pet-kitty[data-phase=error] .k-ear-r { transform: rotate(10deg); }
+.pet-kitty[data-phase=error] .k-all { animation: pet-shake .4s 2; }
+.pet-kitty[data-phase=error] .k-sweat, .pet-kitty.warn .k-sweat { animation: pet-sweat 1.6s ease-in infinite; }
+.pet-kitty.warn .k-sweat { display: inline; }
+@keyframes k-bristle { from { transform: scale(.96); } to { transform: scale(1.04); } }

@@ -1,0 +1,9 @@
+{
+  "name": "浮光",
+  "scripts": ["theme.js"],
+  "styles": ["theme.css"],
+  "options": [
+    {"key": "tone", "label": "颜色", "default": "violet",
+     "choices": [["violet", "紫"], ["mint", "绿"], ["ice", "蓝"], ["rose", "粉"], ["amber", "橙"]]}
+  ]
+}

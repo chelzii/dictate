@@ -1,0 +1,9 @@
+{
+  "name": "宠物",
+  "scripts": ["theme.js", "pets/bunny.js", "pets/kitty.js", "pets/frog.js"],
+  "styles": ["theme.css", "pets/bunny.css", "pets/kitty.css", "pets/frog.css"],
+  "options": [
+    {"key": "pet", "label": "宠物形象", "default": "bunny",
+     "choices": [["bunny", "小兔"], ["kitty", "小猫"], ["frog", "小蛙"]]}
+  ]
+}

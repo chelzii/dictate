@@ -308,6 +308,15 @@ class Daemon:
                 if value not in ('auto', 'asr', 'mix'):
                     return
                 self.settings[key] = value
+            elif key == 'theme':
+                # The panel resolves theme ids; an unknown one falls back to the default theme.
+                if not isinstance(value, str):
+                    return
+                self.settings[key] = value
+            elif key == 'themeOptions':
+                if not (isinstance(value, dict) and all(isinstance(v, dict) for v in value.values())):
+                    return
+                self.settings[key] = value
             else:
                 self.settings[key] = bool(value)
             self.save_settings()

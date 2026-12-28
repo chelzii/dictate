@@ -41,6 +41,10 @@ def environment_checks():
     except (OSError, subprocess.TimeoutExpired):
         gtk = False
     add('GTK3 / PyGObject', gtk, True, f'请为 {GTK_PYTHON} 安装 python3-gi gir1.2-gtk-3.0，或设置 DICTATION_GTK_PYTHON。')
+    webkit = gtk and subprocess.run([GTK_PYTHON, '-c',
+        "import gi; gi.require_version('WebKit2','4.1'); from gi.repository import WebKit2"],
+        capture_output=True, timeout=10).returncode == 0
+    add('WebKitGTK', webkit, True, '浮窗主题需要 gir1.2-webkit2-4.1。')
     atspi = gtk and subprocess.run([GTK_PYTHON, '-c',
         "import gi; gi.require_version('Atspi','2.0'); from gi.repository import Atspi"],
         capture_output=True).returncode == 0

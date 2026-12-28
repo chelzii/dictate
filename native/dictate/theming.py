@@ -1,0 +1,36 @@
+"""Floating panel themes: folders with theme.json, built in or added by the user.
+
+theme.json: {"name": "...", "scripts": [...], "styles": [...],
+             "options": [{"key": "...", "label": "...", "default": "...", "choices": [["value", "label"], ...]}]}
+A folder under ~/.config/<app>/themes/<id>/ replaces a built-in theme with the same id.
+"""
+import json
+from pathlib import Path
+from .config import CONFIG
+
+THEME_DIRS = [Path(__file__).with_name('themes'), CONFIG / 'themes']
+DEFAULT_THEME = 'classic'
+
+
+def discover_themes(directories=None):
+    """Theme specs by folder name, with a file:// base for the panel page."""
+    themes = {}
+    for directory in directories or THEME_DIRS:
+        for manifest in sorted(Path(directory).glob('*/theme.json')):
+            try:
+                spec = json.loads(manifest.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(spec, dict) and isinstance(spec.get('name'), str):
+                themes[manifest.parent.name] = dict(spec, id=manifest.parent.name, base=manifest.parent.as_uri() + '/')
+    return themes
+
+
+def theme_options(spec, chosen):
+    """Every option of the theme with the user's choice, or the theme's default."""
+    options = {}
+    for option in spec.get('options', []):
+        keys = [key for key, _ in option['choices']]
+        value = chosen.get(option['key'])
+        options[option['key']] = value if value in keys else option.get('default', keys[0])
+    return options

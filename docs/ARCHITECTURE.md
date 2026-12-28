@@ -31,7 +31,8 @@ flowchart LR
 - native/dictate/desktop.py：按次启动的桌面 AT-SPI 绑定与回填辅助进程。
 - native/dictate/clipboard.py：纯文本剪贴板访问。
 - native/dictate/audio.py：F9 触发的系统麦克风采集、内存队列、临时 PipeWire 输入源及传统模式音量检测。
-- native/dictate/panel.py、overlay.py：悬浮窗进程及 GTK UI。
+- native/dictate/panel.py、overlay.py：悬浮窗进程。GTK 负责窗口、拖动、停靠和右键菜单，状态文字在这里算好，交给透明 WebKit 视图里的主题绘制。
+- native/dictate/theming.py、themes/、web/：主题发现、内置主题（经典、浮光、宠物）和加载主题的页面。
 - native/dictate/config.py：共享运行路径和默认配置。
 - native/dictate/protocol.py、bridge.py：JSON 行和 Chrome 长度前缀消息。
 - native/dictate/install.py、doctor.py、cli.py：安装事务、只读诊断和命令。

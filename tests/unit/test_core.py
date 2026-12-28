@@ -16,7 +16,7 @@ from dictate.hotkeys import same_target
 from dictate.daemon import Daemon
 from dictate.audio import BufferedMic, Meter
 from Xlib import X
-from dictate import install, doctor
+from dictate import install, doctor, theming
 
 
 class ProtocolTests(unittest.TestCase):
@@ -51,6 +51,49 @@ class PanelTests(unittest.TestCase):
                 panel.flush()
         self.assertEqual(Lines().feed(b''.join(chunks)),
                          [{'phase':'recording'}, {'type':'level', 'value':499}])
+
+
+class ThemeTests(unittest.TestCase):
+    def test_built_in_themes_are_complete(self):
+        themes = theming.discover_themes()
+        self.assertLessEqual({'classic', 'glow', 'pet'}, set(themes))
+        for theme in themes.values():
+            folder = Path(theme['base'][len('file://'):])
+            for name in theme.get('scripts', []) + theme.get('styles', []):
+                self.assertTrue((folder / name).is_file(), (theme['id'], name))
+            for option in theme.get('options', []):
+                self.assertIn(option['default'], [key for key, _ in option['choices']])
+
+    def test_user_theme_replaces_built_in_and_bad_manifest_is_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            user = Path(directory)
+            (user / 'glow').mkdir()
+            (user / 'glow/theme.json').write_text(json.dumps({'name': '我的浮光', 'scripts': ['a.js']}))
+            (user / 'broken').mkdir()
+            (user / 'broken/theme.json').write_text('{not json')
+            themes = theming.discover_themes([theming.THEME_DIRS[0], user])
+        self.assertEqual(themes['glow']['name'], '我的浮光')
+        self.assertTrue(themes['glow']['base'].endswith('/glow/'))
+        self.assertNotIn('broken', themes)
+        self.assertIn('classic', themes)
+
+    def test_options_fall_back_to_defaults(self):
+        spec = theming.discover_themes()['glow']
+        self.assertEqual(theming.theme_options(spec, {}), {'tone': 'violet'})
+        self.assertEqual(theming.theme_options(spec, {'tone': 'mint'}), {'tone': 'mint'})
+        self.assertEqual(theming.theme_options(spec, {'tone': 'neon'}), {'tone': 'violet'})
+
+    def test_daemon_keeps_valid_theme_settings_only(self):
+        daemon = Daemon.__new__(Daemon)
+        daemon.settings = {'theme': 'classic', 'themeOptions': {}}
+        daemon.save_settings = Mock()
+        daemon.push_menu = Mock()
+        daemon.update_setting('theme', 'pet')
+        daemon.update_setting('themeOptions', {'pet': {'pet': 'frog'}})
+        daemon.update_setting('theme', 3)
+        daemon.update_setting('themeOptions', {'pet': 'frog'})
+        self.assertEqual(daemon.settings, {'theme': 'pet', 'themeOptions': {'pet': {'pet': 'frog'}}})
+        self.assertEqual(daemon.save_settings.call_count, 2)
 
 
 class FocusTests(unittest.TestCase):

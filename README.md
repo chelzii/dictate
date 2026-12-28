@@ -57,6 +57,7 @@ Ubuntu X11 上的全局语音输入工具。复用已登录的 ChatGPT 网页听
 - 悬浮窗显示启动、录音计时、音量、转写和错误，支持拖动、复制结果与最近转写。
 - 把浮窗拖到屏幕任意一边松手，空闲时会收成一个小把手。按 F9 自动展开，转写完成约 1 秒后收回。单击把手临时展开 3 秒，右键打开菜单，直接拖回屏幕中间取消停靠。开启“空闲时自动隐藏”会连把手一起隐藏。
 - 右键关闭听写会取消任务、释放录音、关闭专用页面和悬浮窗；保留轻量 F9 监听以便再次唤醒。
+- 右键“主题”切换悬浮窗外观：经典、浮光（紫、绿、蓝、粉、橙）和宠物（小兔、小猫、小蛙），立即生效并记住选择。各主题显示的提示文字相同。
 - 可选提示音、空闲自动隐藏、停顿 3 秒自动结束。单次录音最多 8 分钟，到点自动转写。
 - 浮窗显示“F8 取消”时，按 F8 后这段文字不会填入。ChatGPT 稍后返回的结果会在后台自动从专用页清除，并以「［已取消］」放入右键「最近转写」，需要时可复制找回。F8 后马上按 F9，网页等清理完成再接入，按下即录模式会先在本机收音。
 - 网页连接失败时本机继续录，讲完照常按 F9。网络恢复时的行为见[网络不稳定时怎么用](#网络不稳定时怎么用)。
@@ -67,6 +68,17 @@ Ubuntu X11 上的全局语音输入工具。复用已登录的 ChatGPT 网页听
 - 按住 F9 结束时，录音立即停止。结果返回时若仍按住，最多等 2 秒再提示按 F8 重试。开启按下即录后，松开 F9 就能切换目标并开始下一句。
 - 经常切换输入框时，可在浮窗右键勾选“只复制，不自动粘贴”。此时全局 F9 把结果留在剪贴板，需自己按 Ctrl+V。默认仍自动粘贴。
 
+
+### 自己做一个悬浮窗主题
+
+在 `~/.config/chatgpt-dictation/themes/<主题名>/` 放一个 `theme.json`，再放它引用的脚本和样式，右键“主题”里就会出现。与内置主题同名的文件夹会替换内置版本。
+
+```json
+{"name": "我的主题", "scripts": ["theme.js"], "styles": ["theme.css"],
+ "options": [{"key": "tone", "label": "颜色", "default": "a", "choices": [["a", "甲"], ["b", "乙"]]}]}
+```
+
+`theme.js` 调用 `DictateThemes.register({id, mount(root, options)})`，`mount` 返回 `{update(state), destroy()}`。`state` 里有阶段、标题、按键提示、说明、计时、音量和录音进度，字段说明见 `native/dictate/web/host.js`，可参考 `native/dictate/themes/` 下的三个内置主题。主题四周留出透明边距给光晕和阴影；窗口按主题内容的大小自动收缩。
 ## 点击别处或切到其他网页继续工作
 
 1. 在已授权网页点进目标输入框，按 F9 开始。浮窗提示“已记住输入位置”后，可以点击空白处、点其他输入框或切换标签页。讲完照常按 F9 停录。
@@ -98,7 +110,7 @@ Linux 微信会额外检查聊天输入框的会话标记和会话列表选中�
 ```bash
 git clone https://github.com/chelzii/dictate.git
 cd dictate
-sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin
 ```
 
 1. 在项目根目录运行 `python3 scripts/dictate.py doctor`，处理必需的依赖后运行 `python3 scripts/dictate.py install`。安装器会打印独立的扩展目录和 ID。

@@ -1,5 +1,5 @@
 (() => {
-  const BUILD='editing-6';
+  const BUILD='editing-7';
   if (globalThis.__backgroundDictationTarget?.build===BUILD) return;
   globalThis.__backgroundDictationTarget?.dispose?.();
   const snapshots = new Map();
@@ -25,6 +25,16 @@
   function focused() {
     return document.hasFocus() && !active()?.matches('iframe,frame');
   }
+  // A single-page app can reuse a blank composer for another recipient.
+  // Keep identity in the page only. No DOM content or history state leaves the tab.
+  const contextAttributes=['data-conversation-id','data-thread-id','data-chat-id','data-agent-id','data-channel-id'];
+  function context(el){
+    const ids=[window.navigation?.currentEntry?.id];
+    for(let node=el;node;node=node.parentElement || node.getRootNode().host){
+      for(const name of contextAttributes)if(node.hasAttribute(name))ids.push(name,node.getAttribute(name));
+    }
+    return JSON.stringify(ids);
+  }
   function capture(token) {
     if (!focused()) throw Error('输入焦点已改变，请重新点击目标输入框。');
     const el = active();
@@ -43,6 +53,7 @@
       snapshots.set(token,{url:location.href,el:editor,kind:'editable',original:editor.innerHTML,range});
     }
     const saved=snapshots.get(token);
+    saved.context=context(saved.el);
     if(!editors.has(saved.el))editors.set(saved.el,token);
     return {ok:true,editorKey:editors.get(saved.el)};
   }
@@ -50,6 +61,7 @@
     if (!s?.el.isConnected) throw Error('原输入框已被移除或替换，未自动插入。');
     if (s.url !== location.href) throw Error('原网页地址已改变，未自动插入。');
     const el=s.el;
+    if (context(el)!==s.context) throw Error('原会话已改变，未自动插入。');
     if (el.disabled || el.readOnly || el.matches(':disabled') ||
         (s.kind==='value' ? el.type!==s.type : !el.isContentEditable))
       throw Error('原输入框不可编辑，未自动插入。');
@@ -140,19 +152,31 @@
       const plain=value=>value.replace(/[\r\n]/g,'').replace(/\u00a0/g,' ');
       if (!plain(s.after).includes(plain(text))) throw Error('网页未保留完整文字，请核对原框。');
     }
+    // Remember actual user input during the short framework verification window.
+    s.onEdit=event=>{if(event.isTrusted)s.edited=true;};
+    s.el.addEventListener('input',s.onEdit);
     return {ok:true};
+  }
+  function forget(token){
+    const s=snapshots.get(token);
+    if(s?.onEdit)s.el.removeEventListener('input',s.onEdit);
+    snapshots.delete(token);
   }
   function verify(token) {
     const s=snapshots.get(token);
-    if (!s?.el.isConnected || location.href!==s.url || s.after===undefined) return false;
+    if (!s?.el.isConnected || location.href!==s.url || context(s.el)!==s.context || s.after===undefined) return false;
     const current=s.kind==='value' ? s.el.value : s.el.textContent;
-    if(current!==s.after)return false;
+    if(current!==s.after){
+      // A user may already be typing. Require the entire post-insert value, not a
+      // substring of the transcript. Never rebase queued edits across such input.
+      return !!s.edited && !!s.after && (current.startsWith(s.after) || current.endsWith(s.after));
+    }
     // Rebase later dictations only over a verified change we made ourselves.
     // Never shift a user's overlapping selection or resurrect a replaced editor.
     let seen=false;
     for(const other of snapshots.values()){
       if(other===s){seen=true;continue;}
-      if(!seen || other.el!==s.el || other.original!==s.original || other.url!==s.url)continue;
+      if(!seen || other.el!==s.el || other.original!==s.original || other.url!==s.url || other.context!==s.context)continue;
       if(s.kind==='value'){
         const delta=current.length-s.original.length;
         if(other.start===s.start && other.end===s.end){
@@ -183,6 +207,6 @@
     }
   };
   document.addEventListener('keydown',onKeyDown,true);
-  function dispose(){document.removeEventListener('keydown',onKeyDown,true);clearTimeout(statusTimer);statusNode?.remove();snapshots.clear();}
-  globalThis.__backgroundDictationTarget = {build:BUILD,focused,capture,insert,verify,status,dispose,forget:token=>snapshots.delete(token)};
+  function dispose(){document.removeEventListener('keydown',onKeyDown,true);clearTimeout(statusTimer);statusNode?.remove();for(const token of snapshots.keys())forget(token);}
+  globalThis.__backgroundDictationTarget = {build:BUILD,focused,capture,insert,verify,status,dispose,forget};
 })();

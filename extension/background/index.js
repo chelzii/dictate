@@ -45,7 +45,8 @@ async function dispatch(message){
   const {sessionId:id,action,keyAt,mic,failure,copyOnly}=message;
   if(action==='sleep')return sleepDictation();
   if(action==='open-backend')return openBackend();
-  if(message.finishMic && queue.jobs.has(id))return queue.finish(message);
+  if((message.finishMic || action==='reconnect-mic') && queue.jobs.has(id))return queue.relay(message);
+  if(action==='reconnect-mic')return {ok:false,error:'原录音未连接。'};
   if(action==='cancel' && queue.jobs.has(id))return queue.cancel(id,failure);
   const dest={...message.target,sessionId:id,mic,failure,copyOnly};
   if(action==='toggle' && mic && id && !message.finishMic){
@@ -203,7 +204,7 @@ function connectNative(){
           badge(ok?'✓':'COPY',ok?'#176b55':'#966000')]).catch(()=>{});
         return;
       }
-      if(message.type!=='desktop-command' || !['toggle','cancel','sleep','open-backend'].includes(message.action))return;
+      if(message.type!=='desktop-command' || !['toggle','cancel','sleep','open-backend','reconnect-mic'].includes(message.action))return;
       (async()=>{
         const result=await dispatch(message).catch(e=>({ok:false,error:e.message}));
         port.postMessage({type:'command-result',sessionId:message.sessionId,requestId:message.requestId,action:message.action,mic:message.mic || message.finishMic,...result});

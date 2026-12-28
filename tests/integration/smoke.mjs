@@ -575,6 +575,20 @@ assert.equal(await work("deliveries.at(-1).type"),'retain');
 assert.match((await state()).lastStatus,/原网页地址已改变/);
 console.log('PASS background edits and same-document navigation retain F8 without unwanted insertion');
 
+// A router can replace state without changing the URL or input node.
+for(const change of ["history.replaceState({thread:'B'},'',location.href)",
+                     "area.parentNode.dataset.conversationId='other'"]){
+  await resetBackend();
+  assert((await desktop()).ok);
+  await front(change);
+  await switchWhileWaiting();
+  assert.equal(await front('area.value'),'');
+  assert.equal(await work("deliveries.at(-1).type"),'retain');
+  assert.match((await state()).lastStatus,/原会话已改变/);
+}
+await front("delete area.parentNode.dataset.conversationId");
+console.log('PASS same URL and blank input reused by another chat cannot receive the previous result');
+
 await resetBackend();
 await evaluate(foreground.cdp,"area.blur()");
 assert((await desktop()).ok);
@@ -641,6 +655,17 @@ assert.equal((await state()).lastTiming.delivery,'web-not-retained');
 assert.equal((await state()).lastTiming.outcome,'error');
 assert.equal(await work('deliveries.at(-1).type'),'retain');
 console.log('PASS late application rollback retains the result instead of reporting successful delivery');
+
+// Real trusted typing in the verification window must not prompt a duplicate F8.
+await resetBackend();
+assert((await desktop()).ok);
+const typed=desktop();
+await front("new Promise(resolve=>area.addEventListener('input',()=>resolve(true),{once:true}))");
+await foreground.cdp.call('Input.insertText',{text:'继续'});
+await typed;
+assert.equal(await front('area.value'),phrase+'继续');
+assert.equal((await state()).lastTiming.delivery,'web-verified');
+console.log('PASS immediate user typing after the transcript does not trigger duplicate recovery');
 
 // Stop while device discovery is awaiting Chrome. The stale callback cannot install a route.
 await resetBackend();
@@ -973,6 +998,7 @@ assert((await sessionStart()).ok);
 assert.equal(await work('renewed'),1);
 assert((await sessionEnd()).ok);
 assert.equal((await state()).lastTiming.renewedMic,true);
+assert.equal((await state()).lastTiming.recoveryReason,'unconfirmed');
 assert.equal(await numberOfBackends(),totalTabs);
 console.log('PASS stalled startup after opening audio requests a replacement virtual source in the same tab');
 await rememberControls();
@@ -1025,6 +1051,24 @@ const deliverHeld=async (evaluatePage,text)=>{
   }
   throw Error("Test page did not receive a stop click");
 };
+await resetBackend();
+await work("chrome.storage.session.set({ownedBackendId:"+backendId+"})");
+await schedule('broken-relay');await started('broken-relay');
+const [repair,earlyStop]=await work(`Promise.all([
+  __dispatch({sessionId:'broken-relay',action:'reconnect-mic',previousMic:testReplayLabel,mic:testReplayLabel}),
+  __dispatch({sessionId:'broken-relay',action:'toggle',finishMic:testReplayLabel,keyAt:Date.now(),inputAudio:{issue:'ok'}})
+])`);
+assert(repair.ok,JSON.stringify(repair));
+assert(earlyStop.ok,JSON.stringify(earlyStop));
+await emptyQueue();
+assert.equal(await front('area.value'),phrase);
+assert.equal((await state()).lastTiming.recoveryReason,'output-interrupted');
+assert.equal((await state()).lastTiming.renewedMic,true);
+assert.equal(await numberOfBackends(),totalTabs);
+assert.equal((await schedule('broken-relay',{action:'reconnect-mic',previousMic:testDevice.label})).ok,false);
+console.log('PASS unsubmitted audio reconnects in the same tab with the same editor, finished jobs cannot rewind');
+await rememberControls();
+await resetBackend();
 await back(holdResult);
 assert((await schedule('quick1')).ok);await started('quick1');
 await front("target.value='';target.focus()");

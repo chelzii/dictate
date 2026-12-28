@@ -333,7 +333,7 @@ class DesktopRegressionTests(unittest.TestCase):
             d.on_key('toggle', 12)
         self.assertEqual(d.current.session_id, 'b')
         self.assertEqual(list(d.background), ['a'])
-        self.assertEqual(d.audio_count(), 2)
+        self.assertEqual(len(d.clips) + len(list(d.new_buffers())), 2)
         return d
 
     def test_menu_deduplicates_updates_and_preserves_changes_and_panel_restart(self):
@@ -378,19 +378,127 @@ class DesktopRegressionTests(unittest.TestCase):
         d.on_bridge(dict(type='scheduled', sessionId='b', queued=False))
         self.assertIn('等待听写页', d.show.call_args.kwargs['detail'])
 
-    def test_capacity_includes_waiting_buffers_and_failed_clips(self):
+    def test_short_retained_clips_do_not_consume_active_slots(self):
         d = self.start_pair()
         for i in range(3):
-            d.clips[str(i)] = (Mock(), {})
+            d.clips[str(i)] = (Mock(pcm=b'short'), {})
         d.on_key('toggle', 13)
-        self.assertTrue(d.panel.send.call_args.args[0]['full'])
-        with patch.object(BufferedMic, 'open') as capture:
+        self.assertFalse(d.panel.send.call_args.args[0]['full'])
+        with patch.object(BufferedMic, 'open', return_value=Mock(name='third',pcm=b'pcm',stop_at=None)) as capture:
             d.on_key('toggle', 14)
+            capture.assert_called_once()
+        self.assertEqual(len(d.clips) + len(list(d.new_buffers())), 6)
+        self.assertEqual(len(d.clips), 3)
+
+    def test_full_reservation_refuses_new_capture_but_allows_replay(self):
+        d = self.d
+        d.settings['instantMic'] = True
+        with patch('dictate.daemon.MAX_AUDIO_BYTES', BufferedMic.MAX_BYTES + 4):
+            d.clips['1'] = (Mock(pcm=b'1234'), {})
+            self.assertFalse(d.capacity_block())
+            d.clips['2'] = (Mock(pcm=b'5'), {})
+            self.assertTrue(d.capacity_block())
+            self.assertFalse(d.capacity_block(replay=True))
+
+    def test_no_sixth_active_job(self):
+        from dictate.daemon import Job
+        d = self.start_pair()
+        for n in range(3):
+            d.background[str(n)] = Job(session_id=str(n), phase='transcribing')
+        d.on_key('toggle', 13)
+        with patch.object(BufferedMic,'open') as capture:
+            d.on_key('toggle',14)
             capture.assert_not_called()
         self.assertTrue(d.show.call_args.kwargs['blocked'])
-        d.on_panel(dict(action='cancel-job',sessionId='a'))
-        self.assertFalse(d.panel.send.call_args.args[0]['full'])
-        self.assertEqual(d.audio_count(), 4)
+
+    def test_reconnect_rewinds_without_reopening_capture(self):
+        d = self.start_pair()
+        job = d.current
+        mic = job.live
+        job.phase = 'recording'
+        mic.ready, mic.offset, mic.started = True, 5, 10
+        mic.check.side_effect = BrokenPipeError
+        def renew():
+            mic.name, mic.ready = 'replacement', False
+        mic.renew_output.side_effect = renew
+        d.pump_mic([], [])
+        d.command.assert_called_with('reconnect-mic', job=job, previousMic='b', mic='replacement')
+        self.assertEqual((mic.offset, job.session_id, job.phase), (0,'b','starting'))
+        self.assertFalse(d.reconnect_output(job))
+        d.on_key('toggle', 14)
+        self.assertEqual(mic.stop_at, 14)
+        d.on_bridge(dict(type='status',phase='recording',sessionId='b',mic='replacement'))
+        mic.play.assert_called_once()
+        mic.sent_stop = True
+        self.assertFalse(d.reconnect_output(job))
+
+    def test_pending_text_survives_history_and_resolves_by_id(self):
+        d = self.start_pair()
+        d.history = collections.deque(maxlen=10)
+        a = d.background['a']
+        d.on_bridge(dict(type='status',sessionId='a',phase='transcribing'))
+        d.on_bridge(dict(type='insert',sessionId='a',text='A',requestId=1,web=True))
+        d.on_bridge(dict(type='retain',sessionId='a',text='A'))
+        d.on_bridge(dict(type='status',sessionId='a',phase='error'))
+        for n in range(15):
+            d.remember(str(n))
+        item = next(iter(d.menu_history()))
+        self.assertEqual(item['text'], 'A')
+        self.assertEqual(item['tag'], 'pending')
+        with patch('dictate.daemon.set_clipboard') as copy:
+            d.on_panel({'action':'copy', 'id':item['id']})
+            copy.assert_called_once_with('A')
+        self.assertEqual(len(d.pending_text), 1)
+        d.on_panel({'action':'resolve-text', 'id':item['id']})
+        self.assertFalse(d.pending_text)
+        self.assertEqual(d.current.session_id,'b')
+        self.assertEqual(len(d.history),10)
+
+    def test_tiny_quiet_clip_is_marked_not_deleted(self):
+        d = self.d
+        d.current.session_id = 'tiny'
+        mic = Mock(pcm=bytes(42000))
+        mic.quality.issue.return_value = 'quiet'
+        key = d.keep_clip(mic, 'empty', d.current)
+        self.assertTrue(d.clips[key][1]['short'])
+        self.assertIn('-', d.clips[key][1]['at'])
+        self.assertIs(d.clips[key][0], mic)
+
+    def test_pending_capacity_blocks_new_capture_without_evicting_text(self):
+        from dictate.daemon import MAX_PENDING_TEXT
+        d = self.d
+        for i in range(MAX_PENDING_TEXT):
+            d.current.session_id = str(i)
+            d.remember(str(i), 'pending')
+        with patch.object(BufferedMic,'open') as capture:
+            d.on_key('toggle')
+            capture.assert_not_called()
+        self.assertEqual(len(d.pending_text), MAX_PENDING_TEXT)
+        self.assertIn('待插入文字',d.show.call_args.args[1])
+        d.on_panel(dict(action='resolve-text', id=next(iter(d.pending_text))))
+        self.assertFalse(d.capacity_block())
+
+    def test_recovery_log_has_real_samples_not_padding_or_content(self):
+        d = self.d
+        with tempfile.TemporaryDirectory() as tmp:
+            d.timings = Path(tmp) / 'timings.jsonl'
+            d.current.session_id, d.current.started = 'fixture', 100
+            d.current.live = mic = Mock(duration_ms=980, first_ms=20, detached=True)
+            mic.quality.summary.return_value = {'issue':'ok'}
+            d.capture_stats(d.current,101)
+            info = json.loads(d.timings.with_name('recovery.jsonl').read_text())
+            self.assertEqual((info['durationMs'],info['wallMs'],info['firstAudioMs']),(980,1000,20))
+            self.assertNotIn('text',info)
+            self.assertTrue(info['detached'])
+
+    def test_reap_sound_when_idle(self):
+        d = self.d
+        d.grab_retry = d.recording = None
+        d.players = [Mock()]
+        d.players[0].poll.side_effect = [None,0]
+        self.assertLessEqual(d.timeout(), .5)
+        self.assertIsNone(d.timeout())
+        self.assertEqual(d.players, [])
 
     def test_older_audio_drains_while_new_capture_remains_in_foreground(self):
         d = self.start_pair()
@@ -408,7 +516,7 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertEqual(d.background, {})
         self.assertIs(d.current, b)
         self.assertIsNone(b.live.stop_at)
-        self.assertEqual(d.audio_count(), 1)
+        self.assertEqual(len(d.clips) + len(list(d.new_buffers())), 1)
 
     def test_cancellation_is_scoped_to_one_task(self):
         d = self.start_pair()
@@ -417,7 +525,7 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertFalse(d.background['a'].cancelled)
         d.on_panel(dict(action='cancel-job', sessionId='a'))
         self.assertEqual(d.background, {})
-        self.assertEqual(d.audio_count(), 0)
+        self.assertEqual(len(d.clips) + len(list(d.new_buffers())), 0)
 
     def test_f8_during_network_wait_keeps_audio_and_ignores_late_result(self):
         d = self.start_pair()
@@ -469,7 +577,7 @@ class DesktopRegressionTests(unittest.TestCase):
         self.assertIsNone(d.current.live.stop_at)
         d.on_key('toggle', 14)
         self.assertEqual(list(d.clips), ['a', 'b'])
-        self.assertEqual(d.audio_count(), 2)
+        self.assertEqual(len(d.clips) + len(list(d.new_buffers())), 2)
         self.assertNotEqual(d.clips['a'][0], d.clips['b'][0])
 
     def test_start_while_chrome_connects_preserves_order_without_binding_the_later_tab(self):
@@ -527,6 +635,7 @@ class DesktopRegressionTests(unittest.TestCase):
             mic.read()
         capture.communicate.return_value = (b'ef'*200, None)
         mic.finish(1)
+        self.assertEqual(mic.duration_ms, round(6000 * 1000 / mic.BYTES_PER_SECOND))
         capture.kill.assert_called_once()
         self.assertIsNone(mic.fileno())
         actual = bytearray()
@@ -680,12 +789,12 @@ class DesktopRegressionTests(unittest.TestCase):
     def test_full_list_blocks_capture_until_one_clip_resolved(self):
         d = self.d
         d.settings['instantMic'] = True
-        for i in range(5):
+        for i in range(10):
             self.queue_recording(str(i))
         with patch.object(BufferedMic,'open') as capture:
             d.on_key('toggle')
             capture.assert_not_called()
-        self.assertEqual(len(d.clips),5)
+        self.assertEqual(len(d.clips),10)
         self.assertIn('未录音', d.show.call_args.args[1])
 
     def test_never_auto_paste_replayed_or_unbound_text(self):

@@ -1,7 +1,5 @@
 import {CHATGPT_URL, connection, confirmed} from './connection.js';
 
-// The root compatibility manifest exists only on previously installed machines.
-const ASSET_ROOT=chrome.runtime.getManifest().background.service_worker.startsWith('extension/')?'extension/':'';
 export const SESSION_KEY='dictationSession';
 const watchdog=id=>'dictation-watchdog-'+id;
 // A fresh id per service-worker lifetime; the page script re-injects itself when it differs.
@@ -9,6 +7,7 @@ const BUILD=crypto.randomUUID();
 // Keep 250 ms of text stability, counting time already observed before the idle button.
 const TRANSCRIBE_TIMEOUT_MS=90000;
 const PAGE_LOAD_MS=180000;
+const OPENED_GRACE_MS=2000;
 const STALL_MS=6000;
 const OUTAGE_MS=10*60*1000;
 const STABLE_MS=250;
@@ -85,7 +84,7 @@ export function createLane(number,host){
   function checkCancelled(){if(cancelRequested || host.closing)throw Error('听写已取消。');}
   async function injectPage(tabId){
     await chrome.scripting.executeScript({target:{tabId},func:build=>{globalThis.__backgroundDictationBuild=build;},args:[BUILD]});
-    await chrome.scripting.executeScript({target:{tabId},files:[ASSET_ROOT+'content/chatgpt-page.js']});
+    await chrome.scripting.executeScript({target:{tabId},files:['content/chatgpt-page.js']});
   }
   // Bind clicks and deletion to the document captured at the start of the recording.
   async function page(ref,method,...args){
@@ -129,7 +128,7 @@ export function createLane(number,host){
   }
   // Bind an editor at key-down, before backend loading or clearing can change the active tab.
   async function captureEditor(s,tabId){
-    const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:[ASSET_ROOT+'content/target.js']});
+    const results=await chrome.scripting.executeScript({target:{tabId,allFrames:true},files:['content/target.js']});
     const documents=results.map(r=>r.documentId).filter(Boolean);
     if(!documents.length)throw Error('无法取得目标文档标识。');
     const candidates=await chrome.scripting.executeScript({target:{tabId,documentIds:documents},
@@ -173,6 +172,7 @@ export function createLane(number,host){
     const entry={at:new Date().toISOString(),version:chrome.runtime.getManifest().version,sessionId:s.id,
       lane:t.lane,queueMs:t.queueMs,firstAudioMs:t.firstAudioMs,audioDurationMs:t.audioDurationMs,backlogMs:t.backlogMs,inputAudio:t.inputAudio,cleanupMs:span('inserted','cleaned'),
       offlineMs:t.offlineMs,networkWaitMs:t.networkWaitMs,networkIssue:t.networkIssue,pageReloads:t.reloads,webRetries:t.webRetries,offlineReplay:t.offlineReplay,
+      idleMs:t.idleMs,recoveryReason:t.recoveryReason,recoveryBlock:t.recoveryBlock,reconnectMs:t.reconnectMs,
       startRecovery:t.startRecovery,micState:t.micState,renewedMic:t.renewedMic,pageBlocked:t.pageBlocked,
       pageReason:t.pageReason,editorBound:!!s.targetDocumentId || !!s.desktopBound,desktopBound:s.desktopBound,
       editorIssue:s.editorIssue,delivery:t.delivery,verifyMs:span('written','inserted'),candidate:t.candidate,outcome,sink:s.sink || 'web',coldStart:!!t.opened,...(t.autoFinish?{autoFinish:t.autoFinish}:{}),
@@ -274,7 +274,7 @@ export function createLane(number,host){
   async function rememberBackend(tabId,documentId){
     if(!tabId || !documentId || host.closing)return;
     if((await state.get('backendTabId')).backendTabId!==tabId)return;
-    await local.set({idleBackend:{tabId,documentId,owned:ownedBackendTabs.has(tabId)}});
+    await local.set({idleBackend:{tabId,documentId,at:Date.now(),owned:ownedBackendTabs.has(tabId)}});
     await rememberOwned(tabId,documentId);
     if(number===2){warmTab=tabId;lane.warm=true;}
   }
@@ -353,7 +353,7 @@ export function createLane(number,host){
       await page(s,'click','cancel',selectors);
       await waitFor(s,selectors,st=>!st.cancel && !st.finish,2000,'录音界面尚未退出',{cancellable:false});
     }else if(s.phase==='starting'){
-      if(s.mic && !cancelRequested && await reloadStalledPage(s,selectors))return true;
+      if(s.mic && !cancelRequested && !s.t.startRecovery && await reloadStalledPage(s,selectors))return true;
       // The click can succeed AFTER the user cancelled or the startup timeout expired.
       await isolateBackend(s.backendTabId);
       if(st.visibility==='hidden' && ownedBackendTabs.has(s.backendTabId) && st.userEdits===s.backendUserEdits && !st.text?.trim()){
@@ -736,39 +736,72 @@ export function createLane(number,host){
     if(cancelRequested)throw Error('听写已取消。');
     await toast(s,'正在启动 ChatGPT 后台听写…');
     s.backendDocumentId=initial.documentId;s.backendUserEdits=initial.userEdits;
+    const {idleBackend}=await local.get('idleBackend');
+    if(idleBackend?.at && idleBackend.documentId===initial.documentId)t.idleMs=Math.max(0,t.key-idleBackend.at);
     await waitOnline(s,deadline);
     try{
       await beginRecording(s,config);
     }catch(e){
-      if(!s.mic || !s.desktopId || (e.message!==START_TIMEOUT && !e.message.startsWith('网页看不到临时麦克风')))throw e;
+      if(!s.mic || !s.desktopId || !e.startFailure)throw e;
       checkCancelled();
-      s.t.micState=e.message===START_TIMEOUT?await routeMic(s,'status').catch(()=>'unknown'):'device-error';
-      if(s.t.micState==='denied')throw Error('ChatGPT 麦克风权限被拒绝，请允许后重试。');
-      // No audio has been handed to Chrome yet. A fresh document invalidates the
-      // old click and its delayed microphone requests. Keep both the tab and editor.
-      await waitOnline(s,deadline);
-      if(!await reloadStalledPage(s,config.selectors))throw e;
-      s.t.startRecovery=true;
-      await networkNotice(s,'听写页未响应，已保留录音，正在原页重新接入…');
-      const old=s.backendDocumentId;
-      delete s.backendDocumentId;
-      if(['opened','device-error','requested'].includes(s.t.micState)){
-        const output=await host.request({type:'renew-audio',sessionId:s.desktopId,mic:s.mic});
-        checkCancelled();
-        if(!output.ok)throw Error('临时麦克风重连失败，已保留录音。');
-        s.mic=output.mic;
-        s.t.renewedMic=true;
-      }
-      const fresh=await waitForBackend(s,config.selectors,deadline,old);
-      checkCancelled();
-      if(!idleEditor(fresh))throw Error('重新连接后听写页有未完成的内容，已保留。');
-      s.backendDocumentId=fresh.documentId;
-      s.backendUserEdits=fresh.userEdits;
-      await beginRecording(s,config);
+      t.micState=e.micState || await routeMic(s,'status').catch(()=>'unknown');
+      if(t.micState==='denied')throw Error('ChatGPT 麦克风权限被拒绝，请允许后重试。');
+      t.recoveryReason=e.startFailure;
+      await reconnect(s,config,deadline,e);
     }
   }
 
-  const START_TIMEOUT='听写页未确认录音，请检查麦克风权限。';
+  // Only an unsubmitted session can be restarted. Keep its target snapshot and
+  // replace the page document so no delayed microphone request can consume PCM.
+  async function reconnect(s,config,deadline,cause,replacement){
+    const began=Date.now();
+    await waitOnline(s,deadline);
+    checkCancelled();
+    if(!await reloadStalledPage(s,config.selectors))throw cause;
+    s.t.startRecovery=true;
+    await networkNotice(s,'听写页未响应，已保留录音，正在原页重新接入…');
+    const old=s.backendDocumentId;
+    delete s.backendDocumentId;
+    if(replacement){
+      s.mic=replacement;
+      s.t.renewedMic=true;
+    }else if(s.t.micState!=='not-requested'){
+      const output=await host.request({type:'renew-audio',sessionId:s.desktopId,mic:s.mic});
+      checkCancelled();
+      if(!output.ok)throw Error('临时麦克风重连失败，已保留录音。');
+      s.mic=output.mic;
+      s.t.renewedMic=true;
+    }
+    const fresh=await waitForBackend(s,config.selectors,deadline,old);
+    checkCancelled();
+    if(!idleEditor(fresh))throw Error('重新连接后听写页有未完成的内容，已保留。');
+    s.backendDocumentId=fresh.documentId;
+    s.backendUserEdits=fresh.userEdits;
+    s.t.reconnectMs=Date.now()-began;
+    await beginRecording(s,config);
+  }
+
+  async function reconnectOutput(s,replacement){
+    clearTimeout(limitTimer);
+    await chrome.alarms.clear(watchdog(s.id));
+    const config=await settings();
+    const st=await page(s,'state',config.selectors);
+    checkCancelled();
+    if(st.userEdits!==s.backendUserEdits || st.retry || st.text?.trim() || !st.cancel)
+      throw Error('无法安全重接原听写页，请核对原页。');
+    // Cancel first, and require proof of an empty idle page before rewinding.
+    await page(s,'click','cancel',config.selectors);
+    await waitFor(s,config.selectors,idleEditor,3000,'未确认网页已停录。');
+    s.phase='starting';
+    s.clickedStart=false;
+    s.t.recoveryReason='output-interrupted';
+    await reconnect(s,config,Date.now()+PAGE_LOAD_MS,Error('听写页暂时无法重新接入。'),replacement);
+  }
+
+  const START_TIMEOUT='听写页未确认开始录音。';
+  function startFailure(startFailure,message,micState){
+    return Object.assign(Error(message),{startFailure,micState});
+  }
   function idleEditor(st){
     return st?.start && !st.finish && !st.cancel && !st.retry && st.text?.trim()==='';
   }
@@ -777,17 +810,24 @@ export function createLane(number,host){
     const st=await page(s,'state',selectors).catch(()=>null);
     // A stalled post-submit page can have no buttons at all. It is safe to replace
     // only an owned, unchanged, empty, hidden document on the next explicit request.
+    const blocked=reason=>{if(s.t)s.t.recoveryBlock=reason;return false;};
     const blankStall=s.afterSubmit && st?.text?.trim()==='' && !st.finish && !st.cancel && !st.retry;
-    if((!idleEditor(st) && !blankStall) || st.userEdits!==s.backendUserEdits || st.visibility!=='hidden')return false;
+    if(!st)return blocked('document-unavailable');
+    if((!idleEditor(st) && !blankStall) || st.userEdits!==s.backendUserEdits)return blocked('not-idle');
+    if(st.visibility!=='hidden')return blocked('visible');
     const tab=await chrome.tabs.get(id).catch(()=>null);
-    if(!tab || tab.active || tab.pendingUrl || !onChatGPT(tab.url) || new URL(tab.url).pathname!=='/')return false;
+    if(!tab || tab.pendingUrl || !onChatGPT(tab.url) || new URL(tab.url).pathname!=='/')return blocked('navigated');
+    if(tab.active){
+      const win=await chrome.windows.get(tab.windowId).catch(()=>null);
+      if(!ownedBackendTabs.has(id) || win?.state!=='minimized')return blocked('active');
+    }
     if(s.mic)await routeMic(s,'abort').catch(()=>{});
     checkCancelled();
     await chrome.tabs.reload(id);
     return true;
   }
   async function reloadStalledPage(s,selectors){
-    if(!await reloadIdleTab(s,selectors))return false;
+    if(s.t.recoveryBlock || !await reloadIdleTab(s,selectors))return false;
     s.clickedStart=false;
     s.t.reloads=(s.t.reloads || 0)+1;
     return true;
@@ -800,7 +840,7 @@ export function createLane(number,host){
       const until=Date.now()+discovery;
       while(!await Promise.race([routeMic(s,'prepare',until),pause(discovery),cancelSignal])){
         checkCancelled();
-        if(Date.now()>=until)throw Error('网页看不到临时麦克风。请检查听写页麦克风授权，或右键关闭“按下即录”。');
+        if(Date.now()>=until)throw startFailure('discovery','网页看不到临时麦克风。','device-error');
         await pause(50);
       }
     }
@@ -815,16 +855,34 @@ export function createLane(number,host){
     await page(s,'click','start',config.selectors,s.backendUserEdits);
     if(!s.t.startClick)mark(s,'startClick');
     await save(s);
-    await waitFor(s,config.selectors,st=>{
+    const early=s.mic && s.desktopId && !s.t.startRecovery;
+    const firstCheck=early?OPENED_GRACE_MS:12000;
+    const started=st=>{
       s.t.startState={start:st.start,finish:st.finish,cancel:st.cancel,editor:st.text!==null,visibility:st.visibility};
       return st.finish || st.cancel;
-    },s.mic && !s.t.startRecovery?6000:12000,START_TIMEOUT,{starting:true});
+    };
+    try{
+      await waitFor(s,config.selectors,started,firstCheck,START_TIMEOUT,{starting:true});
+    }catch(e){
+      if(!early || e.message!==START_TIMEOUT)throw e;
+      checkCancelled();
+      const state=await routeMic(s,'status').catch(()=>'unknown');
+      if(state==='denied' || state==='device-error' ||
+         (state==='opened' && s.t.startState.start && s.t.startState.visibility==='hidden'))
+        throw startFailure('unconfirmed',START_TIMEOUT,state);
+      // Permission requests and slow startup UIs can legitimately need longer.
+      try{await waitFor(s,config.selectors,started,6000-firstCheck,START_TIMEOUT);}
+      catch(late){
+        if(late.message!==START_TIMEOUT)throw late;
+        throw startFailure('unconfirmed',START_TIMEOUT);
+      }
+    }
     if(s.mic){
       // Some page versions display the stop button before the microphone promise resolves.
       const until=Date.now()+2000;
       while(!await routeMic(s,'check')){
         checkCancelled();
-        if(Date.now()>=until)throw Error('网页未使用本次录音设备。请右键关闭“按下即录”后重试。');
+        if(Date.now()>=until)throw startFailure('device-mismatch','网页未使用本次录音设备。');
         await pause(40);
       }
       await routeMic(s,'release');
@@ -1040,7 +1098,7 @@ export function createLane(number,host){
           }catch(e){
             try{host.port?.postMessage({type:'retain',sessionId:s.desktopId,text:transcript});}catch{}
             // Report only known reasons. An arbitrary page exception can include user data.
-            const reason=['原输入框已被移除或替换','原网页地址已改变','原输入框内容已改变',
+            const reason=['原输入框已被移除或替换','原网页地址已改变','原会话已改变','原输入框内容已改变',
               '原输入框不可编辑','原编辑器选区已失效','原网页已刷新','网页未保留插入结果']
               .find(prefix=>e.message?.startsWith(prefix));
             throw Error((reason || '未能确认填入原输入框')+'。请核对后按 F8 重新插入文字。');
@@ -1151,6 +1209,12 @@ export function createLane(number,host){
             await publishStatus('cancelled','后台草稿已隔离，下次听写自动打开新页；原文字保留。');
           }else await publishStatus('cancelled','当前没有进行中的听写。');
         }
+        return {ok:true};
+      }
+      if(action==='reconnect-mic'){
+        if(!s?.mic || s.phase!=='recording' || s.mic!==desktopTarget.previousMic || s.t.finishClick || s.t.recoveryReason==='output-interrupted')
+          return {ok:false,error:'原录音已结束。'};
+        await reconnectOutput(s,desktopTarget.mic);
         return {ok:true};
       }
       if(action==='finish-mic' && (!s?.mic || s.mic!==desktopTarget?.finishMic || s.phase!=='recording'))return {ok:false};

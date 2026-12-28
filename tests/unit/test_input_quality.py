@@ -56,6 +56,22 @@ class InputQualityTests(unittest.TestCase):
                 self.assertEqual(mic.quality.volume, 80)
                 mic.close()
 
+    def test_read_delays_are_not_confused_with_silence(self):
+        q = InputQuality()
+        for _ in range(8):
+            q.observe(.12)
+        q.interval(.32)
+        q.interval(.01)
+        for _ in range(102):
+            q.observe(0)
+        self.assertIn('连续', q.warning(6))
+        self.assertEqual(q.summary()['readGaps'], 1)
+        self.assertEqual(q.summary()['maxReadGapMs'], 320)
+        self.assertEqual(q.summary()['quietRunMs'], 4080)
+        q.observe(.16)
+        self.assertEqual(q.warning(7),'')
+        self.assertEqual(q.issue(),'ok')
+
     def test_fixed_gain_meter_does_not_change_raw_peak(self):
         q = InputQuality('FR')
         q.asr = True

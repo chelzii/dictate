@@ -72,7 +72,10 @@ def chrome_running():
     return False
 
 
-MAX_CLIPS = 5
+MAX_ACTIVE = 5
+MAX_AUDIO_COUNT = 10
+MAX_AUDIO_BYTES = MAX_ACTIVE * BufferedMic.MAX_BYTES
+MAX_PENDING_TEXT = 20
 
 
 @dataclass
@@ -97,6 +100,7 @@ class Job:
     editor_hint: str | None = None
     copy_only: bool | None = None
     backlog_ms: int = 0
+    reconnected: bool = False
     started: float = 0
 
     @property
@@ -139,8 +143,6 @@ class Daemon:
             self.settings = {**DEFAULT_SETTINGS, **json.loads(self.settings_path.read_text())}
         except (OSError, ValueError):
             self.settings = dict(DEFAULT_SETTINGS)
-        if self.settings.pop('respeakerLeft', None) is False:
-            self.settings['respeakerMode'] = 'mix'
         self.flex_routes = read_flex_routes()
         self.status = {'pid': os.getpid(), 'flexRoutes': self.flex_routes, 'connected': False, 'phase': 'idle', 'keys': {'toggle': 'F9', 'cancel': 'F8'},
                        'sleeping': self.settings['sleeping']}
@@ -179,6 +181,8 @@ class Daemon:
         self.current = Job()
         self.background = {}
         self.last_menu = None
+        self.pending_text = {}
+        self.players = []
         self.writes = {}
         self.writer_pool = None
 
@@ -191,10 +195,32 @@ class Daemon:
             return self.current
         return self.background.get(key)
 
-    def audio_count(self):
-        # A retry borrows its saved clip, so count each buffer exactly once.
-        return len(self.clips) + sum(1 for j in self.jobs() for m in (j.live, j.saved_audio)
-                                     if m is not None and self.clip_id(m) is None)
+    def new_buffers(self):
+        # Replays borrow a saved clip. Only new recordings need capacity reserved.
+        for job in self.jobs():
+            mic = job.live or job.saved_audio
+            if mic and self.clip_id(mic) is None:
+                yield mic
+
+    def capacity_block(self, replay=False):
+        active = sum(job.active for job in self.jobs())
+        if active >= MAX_ACTIVE:
+            return '任务已满，稍后再试'
+        if len(self.pending_text) + active >= MAX_PENDING_TEXT:
+            return '请先在右键菜单处理待插入文字'
+        if not replay and self.settings.get('instantMic'):
+            buffers = list(self.new_buffers())
+            used = sum(len(m.pcm) for m, _ in self.clips.values())
+            used += sum(BufferedMic.MAX_BYTES if m.stop_at is None else len(m.pcm) for m in buffers)
+            if len(self.clips) + len(buffers) >= MAX_AUDIO_COUNT or used + BufferedMic.MAX_BYTES > MAX_AUDIO_BYTES:
+                return '请先在右键菜单重试或删除录音'
+        return ''
+
+    def reject_start(self, reason, replay):
+        self.event('blocked', None, reason=reason, active=sum(j.active for j in self.jobs()), count=len(self.clips))
+        notice = ('本次未重试，' if replay else '本次未录音，') + reason
+        self.show('transcribing' if self.background or self.current.active else 'error',
+                  notice, detail=notice, blocked=True)
 
     def busy_clip(self, mic):
         return any(j.live is mic or j.saved_audio is mic for j in self.jobs())
@@ -208,7 +234,7 @@ class Daemon:
 
     def record(self, **values):
         self.status.update(values, backgroundCount=len(self.background), pendingAudio=bool(self.clips),
-                           pendingAudioCount=len(self.clips))
+                           pendingAudioCount=len(self.clips), pendingTextCount=len(self.pending_text))
         write_json(CACHE / 'desktop-status.json', self.status)
 
     def show(self, phase, status='', **extra):
@@ -230,7 +256,10 @@ class Daemon:
             if job.preview and job.active and not job.delivered:
                 yield dict(id='preview-' + job.session_id, tag='candidate', text=job.preview,
                            at=time.strftime('%H:%M:%S', time.localtime(job.started)))
-        yield from self.history
+        yield from reversed(self.pending_text.values())
+        for item in self.history:
+            if item.get('id') not in self.pending_text:
+                yield item
 
     def push_menu(self, *, force=False):
         if self.panel.alive():
@@ -241,8 +270,11 @@ class Daemon:
             items = [{**item, 'text': ' '.join(item['text'].split())[:23]} for item in self.menu_history()]
             clips = [dict(info, id=key, busy=self.busy_clip(mic))
                      for key, (mic, info) in reversed(self.clips.items())]
+            limit = self.capacity_block()
             menu = dict(type='menu', history=items, tasks=tasks, background=len(self.background),
-                        settings=self.settings.copy(), clips=clips, full=self.audio_count() >= MAX_CLIPS)
+                        settings=self.settings.copy(), clips=clips, full=bool(limit), limitReason=limit,
+                        pendingTextCount=len(self.pending_text), nearLimit=len(self.clips) >= MAX_AUDIO_COUNT - 2
+                        or len(self.pending_text) >= MAX_PENDING_TEXT - 2)
             if force or menu != self.last_menu:
                 self.last_menu = menu
                 self.panel.send(menu)
@@ -250,17 +282,23 @@ class Daemon:
     def remember(self, text, tag=None, *, job=None):
         # A late cancelled result can shift the menu while it is open.
         source = job or self.current
-        self.history.appendleft({'id': time.monotonic_ns(), 'text': text,
-                                 'at': time.strftime('%H:%M:%S',time.localtime(source.started or time.time())),
-                                 'session': source.session_id, 'tag': tag})
+        item = {'id': time.monotonic_ns(), 'text': text, 'session': source.session_id, 'tag': tag,
+                'at': time.strftime('%m-%d %H:%M:%S', time.localtime(source.started or time.time()))}
+        self.history.appendleft(item)
+        if tag == 'pending':
+            self.pending_text[item['id']] = item
         self.push_menu()
 
     def mark_pending(self, text, pending, job=None):
-        for entry in self.history:
+        for entry in self.menu_history():
             if (entry.get('session') == (job or self.current).session_id and entry['text'] == text
                     and entry.get('tag') in (None, 'pending')):
                 if pending != (entry.get('tag') == 'pending'):
                     entry['tag'] = 'pending' if pending else None
+                    if pending:
+                        self.pending_text[entry['id']] = entry
+                    else:
+                        self.pending_text.pop(entry['id'], None)
                     self.push_menu()
                 break
 
@@ -278,8 +316,8 @@ class Daemon:
     def sound(self, name):
         if self.settings['sounds']:
             try:
-                subprocess.Popen(['canberra-gtk-play', '-i', SOUNDS[name]], stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+                self.players.append(subprocess.Popen(['canberra-gtk-play', '-i', SOUNDS[name]],
+                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
             except FileNotFoundError:
                 pass
 
@@ -294,13 +332,17 @@ class Daemon:
             self.close_mic()
             self.stop_background()
             self.forget_audio(all_clips=True)
+            self.history = collections.deque((entry for entry in self.history if entry.get('tag') != 'pending'),
+                                             maxlen=HISTORY_SIZE)
+            self.pending_text.clear()
+            self.current.pending_insert = None
             self.current.pending = None
             self.current.phase = 'sleeping'
             self.root.ungrab_key(self.cancel_code, X.AnyModifier)
             self.d.sync()
             self.stop_recording()
             self.panel.close()
-            self.record(phase='sleeping', sleeping=True, pending=None, status='听写已关闭，按 F9 重新打开。')
+            self.record(phase='sleeping', sleeping=True, pending=None, pendingInsert=False, status='听写已关闭，按 F9 重新打开。')
         else:
             self.grab(self.cancel_code)
             self.record(sleeping=False)
@@ -370,9 +412,8 @@ class Daemon:
                 return
             if (old.active and old.stopped and (self.parallel or not self.extension_ready)
                     and self.settings.get('instantMic')):
-                if action == 'toggle' and self.audio_count() >= MAX_CLIPS:
-                    self.show('transcribing', '队列已满，本次未录音。', blocked=True)
-                    return
+                if reason := self.capacity_block(action == 'retry-audio'):
+                    return self.reject_start(reason, action == 'retry-audio')
                 self.stop_recording()
                 self.background[old.session_id] = old
                 self.current = Job()
@@ -390,6 +431,8 @@ class Daemon:
             clip_id = clip_id or self.current.retry_id
             if clip_id not in self.clips or self.current.live or self.closing or self.sleeping or self.current.phase in ACTIVE_PHASES:
                 return
+            if reason := self.capacity_block(replay=True):
+                return self.reject_start(reason, True)
             if not self.replay_audio(key_at, clip_id):
                 self.current.phase, self.current.retry_id = 'error', clip_id
                 self.record(phase=self.current.phase, status='无法创建临时音频设备。')
@@ -397,12 +440,8 @@ class Daemon:
                 return
         start = replay or action == 'toggle' and not self.current.live and (self.current.phase not in ACTIVE_PHASES or self.current.cancelled)
         if start and not self.closing:
-            if not replay and self.audio_count() >= MAX_CLIPS and self.settings.get('instantMic'):
-                if self.background:
-                    self.show('transcribing', '队列已满，本次未录音。', blocked=True)
-                else:
-                    self.show('error', '本次未录音。', detail='本次未录音，右键重试或删除一段')
-                return
+            if not replay and (reason := self.capacity_block()):
+                return self.reject_start(reason, False)
             self.current.retry_id = None
             self.forget_audio()
         if (start and not replay and not self.closing and self.settings.get('instantMic')
@@ -452,23 +491,17 @@ class Daemon:
         fields = {'target': target, 'keyAt': int(key_at * 1000)}
         if start:
             self.release_editor()
-            if not self.settings.get('copyOnly'):
+            mic = self.current.live
+            self.current = Job(session_id=mic.name if mic else os.urandom(12).hex(),
+                               phase='starting', started=key_at, live=mic,
+                               backlog_ms=self.current.backlog_ms if replay else 0,
+                               copy_only=self.settings.get('copyOnly', False))
+            if not self.current.copy_only:
                 self.current.editor = DesktopEditor.capture(self.d, target)
                 if self.current.editor:
                     fields['target'] = dict(target, nativeEditor=True)
-            self.current.started = key_at
-            self.current.queued = self.current.waiting = False
-            self.current.editor_hint = None
-            self.current.committing = False
-            self.current.delivered = False
-            self.current.copy_only = self.settings.get('copyOnly', False)
-            self.current.session_id = self.current.live.name if self.current.live else os.urandom(12).hex()
             if replay:
                 self.clip_event('retry', clip_id, self.current.session_id)
-            self.current.cancelled = False
-            self.current.phase = 'starting'
-            self.current.pending_insert = None
-            self.current.mic_failure = self.current.detached_error = self.current.preview = None
             self.record(desktopBound=None, firstAudioMs=self.current.live.first_ms if replay else None, bufferedMic=bool(self.current.live),
                         pendingInsert=False, phase=self.current.phase,
                         inputAudio=self.current.live.quality.summary() if self.current.live else None,
@@ -513,7 +546,7 @@ class Daemon:
             fields.update(firstAudioMs=job.live.first_ms, backlogMs=job.backlog_ms,
                           audioDurationMs=round(len(job.live.pcm) * 1000 / BufferedMic.BYTES_PER_SECOND),
                           inputAudio=job.live.quality.summary())
-        if action in ('toggle', 'cancel') and job.session_id:
+        if action in ('toggle', 'cancel', 'reconnect-mic') and job.session_id:
             fields['sessionId'] = job.session_id
         self.send_bridge({'type': 'desktop-command', 'action': action, 'requestId': str(self.serial), **fields})
 
@@ -560,10 +593,12 @@ class Daemon:
         except Exception as error:
             message = str(error)
             self.current.phase = 'error'
+            self.event('insert-retry-failed', self.current.session_id)
             self.record(phase='error', status=message, pendingInsert=True)
             self.show('error', message, retryInsert=True, fix='copy')
             self.send_bridge({'type': 'retry-insert-result', 'ok': False, 'error': message})
             return True
+        self.event('insert-copied' if copied else 'paste-requested', self.current.session_id)
         self.mark_pending(text, False)
         self.current.pending_insert = None
         self.current.phase = 'copied' if copied else 'done'
@@ -736,7 +771,7 @@ class Daemon:
             self.closing = False
             self.record(phase='error', status=message.get('error'))
             self.show('error', message.get('error', '关闭未完成，请重试。'))
-        elif kind == 'command-result' and message.get('action') == 'toggle' and not message.get('ok'):
+        elif kind == 'command-result' and message.get('action') in ('toggle', 'reconnect-mic') and not message.get('ok'):
             if (job.live and not job.live.detached and message.get('mic') == job.live.name) or job.phase == 'starting':
                 self.on_status({'phase': 'error', 'ok': False, 'status': message.get('error') or '网页未接入本次录音。'},job)
         elif kind == 'status':
@@ -1000,7 +1035,7 @@ class Daemon:
                     self.recording['start'] -= message['elapsedMs'] / 1000
                 elif not job.live:
                     self.sound('start')
-        elif phase != 'recording' and previous == 'recording':
+        elif phase != 'recording' and previous == 'recording' and not job.live:
             self.stop_recording()
         if self.parallel or self.background:
             self.push_menu()
@@ -1030,14 +1065,17 @@ class Daemon:
     def log_timing(self, entry):
         # Rotate by file size instead of re-reading the entire log after each sentence.
         if entry.get('bufferedMic') and not self.is_stale(entry):
-            entry['firstAudioMs'] = self.status.get('firstAudioMs')
+            entry.setdefault('firstAudioMs', self.status.get('firstAudioMs'))
         self.append_log(self.timings, entry)
 
-    def clip_event(self, event, key, session_id):
+    def event(self, event, session_id, **fields):
         if hasattr(self, 'timings'):
             self.append_log(self.timings.with_name('recovery.jsonl'), {
                 'at': time.strftime('%Y-%m-%dT%H:%M:%S%z'), 'event': event,
-                'clipId': key, 'sessionId': session_id, 'count': len(self.clips)})
+                'sessionId': session_id, **fields})
+
+    def clip_event(self, event, key, session_id):
+        self.event(event, session_id, clipId=key, count=len(self.clips))
 
     @staticmethod
     def append_log(path, entry):
@@ -1058,8 +1096,10 @@ class Daemon:
         key = self.clip_id(mic)
         if key is None:
             key = job.session_id or os.urandom(8).hex()
-            self.clips[key] = mic, {'at': time.strftime('%H:%M:%S', time.localtime(job.started or time.time())),
-                                    'seconds': max(1, round(len(mic.pcm) / mic.BYTES_PER_SECOND))}
+            duration = round(len(mic.pcm) * 1000 / BufferedMic.BYTES_PER_SECOND)
+            self.clips[key] = mic, {'at': time.strftime('%m-%d %H:%M:%S', time.localtime(job.started or time.time())),
+                                    'seconds': max(1, round(duration / 1000)),
+                                    'short': duration < 850 and mic.quality.issue() in ('quiet','short','silent')}
         self.clips[key][1]['reason'] = (reason or '听写中断')[:28]
         self.clip_event('retained', key, job.session_id)
         return key
@@ -1123,17 +1163,48 @@ class Daemon:
             return '正在重试上一段录音…'
         return '已停录，正在送完已录声音…' if job.live.ready else '已停录，等待听写页连接…'
 
+    def capture_stats(self, job, at):
+        mic = job.live
+        if hasattr(self, 'timings'):
+            self.event('capture', job.session_id, durationMs=mic.duration_ms,
+                       wallMs=round((at - job.started) * 1000), firstAudioMs=mic.first_ms,
+                       inputAudio=mic.quality.summary(), detached=mic.detached)
+
     def finish_mic(self, key_at, reason=None):
         if self.current.live.stop_at is None:
-            self.current.live.finish(key_at, reason)
+            mic = self.current.live
+            mic.finish(key_at, reason)
+            self.capture_stats(self.current, key_at)
             self.push_menu()
-            if self.current.live.detached:
+            if mic.detached:
                 self.on_status(self.current.detached_error or {'phase': 'error', 'status': '听写页的连接中断。'})
                 return
             detail = self.stopped_hint(self.current)
             self.record(status=detail, inputAudio=self.current.live.quality.summary())
             self.current.backlog_ms = round(len(self.current.live.data) * 1000 / BufferedMic.BYTES_PER_SECOND)
             self.show('transcribing', detail=detail)
+
+    def reconnect_output(self, job):
+        # The old page has not been asked to submit. The extension must confirm
+        # cancellation and an empty document before it can start the new relay.
+        mic = job.live
+        if not self.extension_ready or not mic.ready or mic.sent_stop or job.reconnected or job.cancelled:
+            return False
+        old = mic.name
+        try:
+            mic.renew_output()
+        except OSError:
+            return False
+        mic.offset = 0
+        job.reconnected = True
+        job.phase = 'starting'
+        job.backlog_ms = round(len(mic.pcm) * 1000 / BufferedMic.BYTES_PER_SECOND)
+        self.event('reconnecting', job.session_id, bufferedMs=job.backlog_ms)
+        self.command('reconnect-mic', job=job, previousMic=old, mic=mic.name)
+        if job is self.current:
+            self.show('transcribing' if job.stopped else 'recording', detail='音频连接中断，正在重新接入…')
+        self.push_menu()
+        return True
 
     def pump_mic(self, readable, writable, job=None):
         job = job or self.current
@@ -1157,6 +1228,8 @@ class Daemon:
                 mic.write()
             mic.check()
         except BrokenPipeError:
+            if self.reconnect_output(job):
+                return
             self.on_status({'phase': 'error', 'status': '听写页的音频连接中断。'},job)
             if self.extension_ready:
                 self.command('cancel', job=job, failure='听写页的音频连接中断。')
@@ -1167,6 +1240,7 @@ class Daemon:
             if mic.first_ms is not None:
                 # Preserve the captured prefix on input loss, even if Chrome is still starting.
                 mic.finish(time.time())
+                self.capture_stats(job, mic.stop_at)
                 message = f'收音中断（{error}），仅保留中断前的声音。'
                 self.on_status({'phase':'error', 'status':message, 'ok':False},job)
                 if self.extension_ready:
@@ -1298,6 +1372,18 @@ class Daemon:
                 self.record(phase=self.current.phase)
             else:
                 self.on_key('retry-audio', clip_id=key)
+        elif action == 'resolve-text':
+            item = self.pending_text.pop(message.get('id'), None)
+            if item:
+                item['tag'] = 'resolved'
+                if item['session'] == self.current.session_id:
+                    self.current.pending_insert = None
+                    if self.current.phase == 'error':
+                        self.current.phase = 'idle'
+                        self.show('idle')
+                self.event('text-resolved', item['session'])
+                self.record(phase=self.current.phase, pendingInsert=bool(self.current.pending_insert))
+                self.push_menu()
         elif action == 'copy':
             entry_id = message.get('id')
             if entry_id is None:
@@ -1308,6 +1394,10 @@ class Daemon:
                 try:
                     set_clipboard(text)
                     self.restore = None
+                    if entry_id in self.pending_text:
+                        self.event('text-copied', self.pending_text[entry_id]['session'])
+                    elif not entry_id and self.current.pending_insert:
+                        self.event('text-copied', self.current.session_id)
                     if self.current.phase not in ACTIVE_PHASES:
                         self.show('copied', '已复制到剪贴板。')
                 except (subprocess.SubprocessError, FileNotFoundError):
@@ -1328,6 +1418,10 @@ class Daemon:
                 deadlines.append(job.deferred[0])
             if job.pending:
                 deadlines.append(job.pending['deadline'])
+        if self.players:
+            self.players = [p for p in self.players if p.poll() is None]
+            if self.players:
+                deadlines.append(time.monotonic() + .5)
         if self.writes:
             deadlines.append(time.monotonic() + .02)
         if self.recording or any(j.live for j in self.jobs()):
@@ -1433,6 +1527,10 @@ class Daemon:
         self.forget_audio(all_clips=True)
         if self.writer_pool:
             self.writer_pool.shutdown(wait=True)
+        for player in self.players:
+            if player.poll() is None:
+                player.kill()
+            player.wait()
         if self.candidate:
             self.candidate.close()
         for code in self.codes:

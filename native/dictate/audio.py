@@ -148,6 +148,13 @@ class InputQuality:
         self.frames = self.audible = self.strong = 0
         self.hot = deque(maxlen=24)
         self.overloaded = False
+        self.gap_ms = self.gaps = self.quiet_frames = self.longest_quiet = 0
+
+    def interval(self, seconds):
+        # A delayed read can also be a scheduling pause. Report it separately
+        # from actual sample loss and never throw away audio based on it.
+        self.gap_ms = max(self.gap_ms, round(seconds * 1000))
+        self.gaps += seconds >= .2
 
     def settings(self, device):
         levels = device.volume.values
@@ -160,7 +167,10 @@ class InputQuality:
         self.frames += 1
         self.audible += level >= .001
         # The fixed-gain ASR signal is quieter. Scale only the meter, never the PCM.
-        self.strong += self.meter_level(level) >= SOFT_LEVEL
+        strong = self.meter_level(level) >= SOFT_LEVEL
+        self.strong += strong
+        self.quiet_frames = 0 if strong else self.quiet_frames + 1
+        self.longest_quiet = max(self.longest_quiet, self.quiet_frames)
         self.hot.append(level >= .999)
         self.overloaded |= sum(self.hot) >= 3
 
@@ -191,12 +201,15 @@ class InputQuality:
             if self.audible < 3:
                 return '几乎没有声音，请检查麦克风'
             return '录音声音偏小，请靠近麦克风'
+        if self.strong >= 3 and self.quiet_frames >= 100:
+            return '连续数秒声音偏小，请检查收音'
         return ''
 
     def summary(self):
         return {'channel': {'FL': 'left', 'FR': 'right'}.get(self.channel, 'default'),
                 'profile': ('asr' if self.asr else 'enhanced') if self.channel else 'system',
-                'volumePct': self.volume,
+                'volumePct': self.volume, 'maxReadGapMs': self.gap_ms, 'readGaps': self.gaps,
+                'quietRunMs': self.longest_quiet * 40,
                 'peakDbfs': round(20 * math.log10(self.peak), 1) if self.peak else None,
                 'issue': self.issue()}
 
@@ -210,6 +223,7 @@ class BufferedMic:
 
     RATE = 48000
     BYTES_PER_SECOND = RATE * 2
+    MAX_BYTES = 482 * BYTES_PER_SECOND
     FORMAT = ['--rate', str(RATE), '--channels', '1', '--format', 's16', '--latency', '10ms']
 
     def __init__(self, source, name, key_at, *, channel=None):
@@ -226,7 +240,7 @@ class BufferedMic:
         self.pcm = bytearray(self.BYTES_PER_SECOND // 12)
         self.offset = 0
         self.detached = False
-        self.samples = 0
+        self.samples = self.captured_bytes = 0
         self.peak = 0
         self.first_ms = None
         self.started = self.last_read = self.last_write = time.monotonic()
@@ -250,6 +264,10 @@ class BufferedMic:
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
             pipesize=4096)
         os.set_blocking(self.output.stdin.fileno(), False)
+
+    @property
+    def duration_ms(self):
+        return round(self.captured_bytes * 1000 / self.BYTES_PER_SECOND)
 
     @property
     def data(self):
@@ -317,10 +335,17 @@ class BufferedMic:
         chunk = os.read(self.fileno(), 65536)
         if not chunk:
             raise OSError('麦克风已断开')
-        self.last_read = time.monotonic()
+        return self.consume(chunk)
+
+    def consume(self, chunk):
+        now = time.monotonic()
+        if self.first_ms is not None:
+            self.quality.interval(now - self.last_read)
+        self.last_read = now
         if self.first_ms is None:
             self.first_ms = round((time.time() - self.key_at) * 1000)
         self.pcm.extend(chunk)
+        self.captured_bytes += len(chunk)
         self.samples += len(chunk)
         self.peak = max(self.peak, max(map(abs, array.array('h', chunk))))
         if self.samples >= self.BYTES_PER_SECOND // 25:
@@ -344,7 +369,9 @@ class BufferedMic:
         self.stop_at = key_at
         self.stop_reason = reason
         self.capture.kill()
-        self.pcm.extend(self.capture.communicate()[0])
+        tail = self.capture.communicate()[0]
+        if tail:
+            self.consume(tail)
         self.capture = None
         # Push the last spoken samples past the pipe and device buffers before clicking Finish.
         self.pcm.extend(bytes(self.BYTES_PER_SECOND // 5))
@@ -353,10 +380,10 @@ class BufferedMic:
         now = time.monotonic()
         if self.capture and now - self.last_read > 3:
             raise OSError('未收到本机麦克风数据')
-        if self.output and (self.output.poll() is not None or
+        if not self.sent_stop and self.output and (self.output.poll() is not None or
                             (self.writer() is not None and now - self.last_write > 3)):
             raise BrokenPipeError('网页未接收虚拟麦克风的声音')
-        if len(self.pcm) > 482 * self.BYTES_PER_SECOND:
+        if len(self.pcm) > self.MAX_BYTES:
             raise OSError('录音超过 8 分钟上限')
 
     def close(self):

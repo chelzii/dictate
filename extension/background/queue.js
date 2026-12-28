@@ -81,12 +81,18 @@ export class DictationQueue {
     }).catch(()=>this.fail(job,'听写页接入失败。'));
   }
 
-  async finish(message) {
+  async relay(message) {
     const job=this.jobs.get(message.sessionId);
     if(!job?.lane)return {ok:false,error:'录音任务已结束。'};
-    await job.start;
-    if(this.jobs.get(job.id)!==job)return {ok:false};
-    return job.lane.run('finish-mic',null,message,message.keyAt,message.reason);
+    // A stop can arrive while the replacement device is still being attached.
+    // Sequence both on this job only. Other sessions remain independent.
+    const action=message.finishMic?'finish-mic':'reconnect-mic';
+    const operation=job.start.then(result=>{
+      if(!result.ok || this.jobs.get(job.id)!==job)return {ok:false};
+      return job.lane.run(action,null,message,message.keyAt,message.reason);
+    });
+    if(action==='reconnect-mic')job.start=operation;
+    return operation;
   }
 
   cancel(id, failure) {

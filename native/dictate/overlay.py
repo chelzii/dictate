@@ -42,7 +42,7 @@ ICONS = {'done': 'object-select-symbolic', 'copied': 'edit-copy-symbolic', 'erro
          'cancelled': 'window-close-symbolic'}
 FIX_HINTS = {'open-backend': '点击处理', 'copy': '点击复制'}
 HISTORY_TAGS = {'cancelled': '［已取消］', 'residue': '［后台残留］',
-                'pending': '［待插入］', 'candidate': '［未确认］'}
+                'pending': '［待插入］', 'resolved': '［已处理］', 'candidate': '［未确认］'}
 # Status texts that only repeat the title are not shown as a detail line.
 REDUNDANT = {'听写已取消。', '文字已填入原输入框。'}
 HINT_SECONDS = 4          # key hints first, then the remaining time
@@ -64,6 +64,8 @@ window.solid {background-color:#1d1f25;}
 #grip.bottom {border-radius:8px 8px 0 0;}
 #grip-line {background-color:#71b89d;border-radius:2px;}
 #grip.hover #grip-line {background-color:#a0f4ce;}
+#grip.pending #grip-line {background-color:#ffc469;}
+#grip.full #grip-line {background-color:#ff827c;}
 #panel {min-width:236px;background-color:#1d1f25;color:#eef0f4;border:1px solid rgba(255,255,255,.08);border-radius:20px;
   padding:9px 15px 9px 13px;box-shadow:0 3px 8px rgba(0,0,0,.40);font-family:"Noto Sans CJK SC","Ubuntu Sans",sans-serif;}
 menu.dictate-menu menuitem {padding:6px 12px;}
@@ -129,7 +131,9 @@ class Capsule:
         self.clips = []
         self.tasks = []
         self.background = 0
-        self.full = self.blocked = self.can_start = False
+        self.full = self.blocked = self.can_start = self.near_limit = False
+        self.limit_reason = ''
+        self.pending_count = 0
         self.live_detail = ''      # from the daemon while a phase lasts (e.g. no sound)
         self.base_detail = ''      # came with the status, or the limit warning
         self.levels = [0.0] * BAR_COUNT
@@ -312,8 +316,9 @@ class Capsule:
             recordings = submenu_for(self.menu, f'待处理录音（{len(self.clips)}）')
             for clip in self.clips:
                 minutes, seconds = divmod(clip['seconds'], 60)
-                actions = submenu_for(recordings, f"{clip['at']}  {minutes}:{seconds:02}  {clip['reason'][:14]}")
-                for action, label in [('retry-audio', '重试这段录音'), ('discard-audio', '删除这段录音')]:
+                duration = '不足 1 秒 · 可能误触' if clip.get('short') else f'{minutes}:{seconds:02}'
+                actions = submenu_for(recordings, f"{clip['at']}  {duration}  {clip['reason'][:14]}")
+                for action, label in [('retry-audio', '重试到当前输入框'), ('discard-audio', '删除这段录音')]:
                     button = Gtk.MenuItem(label=label)
                     button.connect('activate', lambda _, key=clip['id'], cmd=action: send({'action':cmd, 'audioId':key}))
                     button.set_sensitive(not clip['busy'] and (action == 'discard-audio' or
@@ -327,13 +332,21 @@ class Capsule:
                 button = Gtk.MenuItem(label=f"{entry['at']}  {HISTORY_TAGS[entry['tag']]}{entry['text'][:22]}")
                 button.connect('activate', lambda _, i=entry['id']: send({'action': 'copy', 'id': i}))
                 texts.append(button)
+        pending = [h for h in waiting if h.get('tag') == 'pending']
+        if pending:
+            resolved = submenu_for(self.menu, '标记文字已处理')
+            for entry in pending:
+                button = Gtk.MenuItem(label=f"{entry['at']}  {entry['text'][:22]}")
+                button.connect('activate', lambda _, i=entry['id']: send({'action':'resolve-text', 'id':i}))
+                resolved.append(button)
         # 复制上次结果 means the last pasted transcript; cancelled ones are only listed below.
         latest = next((h['id'] for h in self.history if not h.get('tag')), None)
         item('复制上次结果', lambda: send({'action': 'copy', 'id': latest}), latest is not None)
         recent = Gtk.MenuItem(label='最近转写')
         submenu = Gtk.Menu()
         submenu.get_style_context().add_class('dictate-menu')
-        for entry in self.history:
+        recent_entries = [entry for entry in self.history if entry.get('tag') != 'pending']
+        for entry in recent_entries:
             text = ' '.join(entry['text'].split())
             short = text if len(text) <= 22 else text[:22] + '…'
             tag = HISTORY_TAGS.get(entry.get('tag'), '')
@@ -341,7 +354,7 @@ class Capsule:
             sub.connect('activate', lambda _, i=entry['id']: send({'action': 'copy', 'id': i}))
             submenu.append(sub)
         recent.set_submenu(submenu)
-        recent.set_sensitive(bool(self.history))
+        recent.set_sensitive(bool(recent_entries))
         self.menu.append(recent)
         item('打开专用 ChatGPT 页', lambda: send({'action': 'open-backend'}))
         self.menu.append(Gtk.SeparatorMenuItem())
@@ -364,7 +377,7 @@ class Capsule:
         check('只复制，不自动粘贴', 'copyOnly')
         check('停顿 3 秒自动结束', 'autoStopOnPause')
         self.menu.append(Gtk.SeparatorMenuItem())
-        item('关闭听写（清空暂存录音）' if self.clips else '关闭听写', self.close_dictation)
+        item('关闭听写（清空暂存录音和文字）' if self.clips or pending else '关闭听写', self.close_dictation)
         self.menu.show_all()
 
     def close_dictation(self):
@@ -523,7 +536,7 @@ class Capsule:
                 'detail': self.detail.get_text() if self.detail.get_visible() else '',
                 'hint': self.hint.get_text(), 'acceptFocus': self.window.get_accept_focus(),
                 'shown': self.window.get_visible(), 'position': {'x': x, 'y': y}, 'draggable': True,
-                'edge': self.edge, 'folded': self.folded,
+                'edge': self.edge, 'folded': self.folded, 'pendingTextCount': self.pending_count, 'pendingAudioCount': len(self.clips),
                 'timer': self.timer.get_text(), 'warning': self.panel.get_style_context().has_class('warning'),
                 'meter': [round(level, 2) for level in self.levels], 'history': len(self.history), 'background': self.background}
         if data != self.last_snapshot:
@@ -540,14 +553,21 @@ class Capsule:
     def set_detail(self):
         text = self.live_detail or self.base_detail
         if self.phase == 'transcribing' and self.full:
-            text = '队列已满，本次未录音' if self.blocked else '队列已满，稍后可继续录音'
+            text = ('队列已满，本次未录音' if self.blocked else '队列已满') + ' · ' + (self.limit_reason or '稍后可继续录音')
         elif self.background and self.phase in ('recording', 'transcribing', 'starting'):
             text = f'后台 {self.background} 段' + (' · ' + text if text else '')
         elif self.phase in ('idle', 'done', 'copied', 'cancelled') and not text:
+            notes = []
             if self.clips:
-                text = f'{len(self.clips)} 段录音待重试 · 右键查看'
-            elif self.phase == 'done' and any(h.get('tag') == 'pending' for h in self.history):
-                text = '另有文字待插入 · 右键查看'
+                notes.append(f'{len(self.clips)} 段录音待重试')
+            if self.pending_count:
+                notes.append(f'{self.pending_count} 段文字待插入')
+            if self.full:
+                notes.insert(0, self.limit_reason or '队列已满')
+            elif self.near_limit:
+                notes.insert(0, '暂存即将满')
+            if notes:
+                text = ' · '.join(notes + ['右键查看'])
         context = self.panel.get_style_context()
         if text != self.detail.get_text() or bool(text) != self.detail.get_visible():
             self.detail.set_text(text)
@@ -670,7 +690,7 @@ class Capsule:
             else:
                 self.fix = 'retry-audio'
                 self.click_audio_id = message.get('audioId')
-                self.hint.set_markup('点击或按 <b>F8</b> 重试')
+                self.hint.set_markup('选好输入框，点击或按 <b>F8</b> 重试')
                 message['detail'] = status + ' 录音已保留。右键可查看待处理录音。'
         elif self.fix in FIX_HINTS:
             self.hint.set_text(FIX_HINTS[self.fix])
@@ -731,6 +751,12 @@ class Capsule:
             self.tasks = message.get('tasks') or []
             self.background = message.get('background', 0)
             self.full = bool(message.get('full'))
+            self.near_limit = bool(message.get('nearLimit'))
+            self.limit_reason = message.get('limitReason', '')
+            self.pending_count = message.get('pendingTextCount', 0)
+            style = self.grip.get_style_context()
+            for name, enabled in [('pending', self.pending_count or self.clips), ('full', self.full or self.near_limit)]:
+                (style.add_class if enabled else style.remove_class)(name)
             if not self.full:
                 self.blocked = False
             if self.phase == 'transcribing':

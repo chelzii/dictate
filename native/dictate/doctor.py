@@ -20,6 +20,9 @@ def installed_status():
     return {'installed': (INSTALL / 'daemon').exists(), 'running': alive,
             'connected': bool(alive and data.get('connected')), 'phase': data.get('phase') if alive else 'stopped',
             'extensionVersion': data.get('extensionVersion') if alive and data.get('connected') else None,
+            'backgroundCount': data.get('backgroundCount', 0) if alive else 0,
+            'pendingAudioCount': data.get('pendingAudioCount', 0) if alive else 0,
+            'pendingTextCount': data.get('pendingTextCount', 0) if alive else 0,
             'socket': SOCKET_PATH.exists()}
 
 

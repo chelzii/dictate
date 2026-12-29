@@ -166,6 +166,21 @@ function nativeRequest(message){
     try{nativePort.postMessage({...message,requestId});}catch(e){clearTimeout(timeout);nativePending.delete(requestId);reject(e);}
   });
 }
+// An update replaces these files on disk and restarts the native service, so the extension
+// reconnects. When the files on disk are newer than the running code, reload once nothing is in
+// progress: this does what the reload button in chrome://extensions does, keeping the ID and grants.
+let reloadTimer=null;
+async function reloadIfUpdated(){
+  if(reloadTimer)return;
+  const disk=await fetch(chrome.runtime.getURL('manifest.json'),{cache:'no-store'}).then(r=>r.json()).catch(()=>null);
+  if(!disk || disk.version===chrome.runtime.getManifest().version)return;
+  const attempt=async()=>{
+    reloadTimer=null;
+    if(queue.jobs.size || primary.busy() || spare.busy() || await session()){reloadTimer=setTimeout(attempt,2000);return;}
+    chrome.runtime.reload();
+  };
+  reloadTimer=setTimeout(attempt,0);
+}
 function connectNative(){
   if(nativePort)return;
   clearTimeout(reconnectTimer);
@@ -191,7 +206,7 @@ function connectNative(){
       spare.disconnected();
     });
     port.onMessage.addListener(message=>{
-      if(message.type==='hello'){reconnectDelay=1000;configuredLimitMs=0;chrome.alarms.clear(RECONNECT_ALARM);return;}
+      if(message.type==='hello'){reconnectDelay=1000;configuredLimitMs=0;chrome.alarms.clear(RECONNECT_ALARM);reloadIfUpdated();return;}
       if(message.type==='config'){configuredLimitMs=Number(message.recordLimitMs) || 0;return;}
       if(message.type==='insert-result' || message.type==='replay-result'){
         const pending=nativePending.get(message.requestId);if(!pending)return;

@@ -22,7 +22,7 @@ def wait_until(predicate):
     raise AssertionError(f'timed out waiting for {predicate}')
 
 
-def check_chrome(env, paths, status):
+def check_chrome(env, paths, status, update):
     profile = Path(paths['nativeHosts'][0]).parents[1]
     (profile / 'Default').mkdir(exist_ok=True)
     (profile / 'Default/Preferences').write_text('{"extensions":{"ui":{"developer_mode":true}}}')
@@ -40,6 +40,9 @@ def check_chrome(env, paths, status):
             version = json.loads((Path(paths['extension']) / 'manifest.json').read_text())['version']
             wait_until(lambda: status()['extensionVersion'] == version)
             print('PASS real Chrome loads the installed directory and connects through its native host', flush=True)
+            update('9.9.9')
+            wait_until(lambda: status()['connected'] and status()['extensionVersion'] == '9.9.9')
+            print('PASS an update reloads the running extension without chrome://extensions', flush=True)
         finally:
             chrome.terminate()
 
@@ -118,7 +121,16 @@ assert app and app.launch([], None)
         pid = int((Path(paths['cache']) / 'daemon.pid').read_text())
         assert Path('/proc', str(pid), 'cwd').samefile(install)
         print('PASS desktop autostart with spaces, quotes, dollar, percent and non-ASCII characters', flush=True)
-        check_chrome(clean, paths, status)
+
+        def update(version):
+            newer = home / f'更新 {version}'
+            for name in ('scripts', 'native/dictate', 'extension'):
+                shutil.copytree(ROOT / name, newer / name, ignore=shutil.ignore_patterns('__pycache__'))
+            manifest = newer / 'extension/manifest.json'
+            manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), version=version)))
+            run('update', '--source', newer)
+
+        check_chrome(clean, paths, status, update)
         before = settings.read_bytes()
         assert json.loads(before)['copyOnly'] is True
         run('uninstall')

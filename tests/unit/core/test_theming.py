@@ -13,9 +13,8 @@ class ThemeTests(unittest.TestCase):
         self.assertLessEqual({'classic', 'glow', 'pet'}, set(themes))
         self.assertTrue(theming.HOST_PAGE.is_file())
         for theme in themes.values():
-            folder = Path(theme['base'][len('file://'):])
             for name in theme.get('scripts', []) + theme.get('styles', []):
-                self.assertTrue((folder / name).is_file(), (theme['id'], name))
+                self.assertTrue((theme['folder'] / name).is_file(), (theme['id'], name))
             for option in theme.get('options', []):
                 self.assertIn(option['default'], [key for key, _ in option['choices']])
 

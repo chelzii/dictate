@@ -15,7 +15,7 @@ DEFAULT_THEME = 'classic'
 
 
 def discover_themes(directories):
-    """Theme specs by folder name, with a file:// base for the panel page."""
+    """Theme specs by folder name, with the folder and its file:// base for the panel page."""
     themes = {}
     for directory in directories:
         for manifest in sorted(Path(directory).glob('*/theme.json')):
@@ -24,7 +24,8 @@ def discover_themes(directories):
             except (OSError, ValueError):
                 continue
             if isinstance(spec, dict) and isinstance(spec.get('name'), str):
-                themes[manifest.parent.name] = dict(spec, id=manifest.parent.name, base=manifest.parent.as_uri() + '/')
+                themes[manifest.parent.name] = dict(spec, id=manifest.parent.name, folder=manifest.parent,
+                                                    base=manifest.parent.as_uri() + '/')
     return themes
 
 

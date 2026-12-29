@@ -131,7 +131,7 @@ assert actions == [{'action':'retry-audio','audioId':'first'},
 panel.on_message(dict(phase='idle'))
 panel.on_message(dict(type='menu', clips=[dict(clips[0],short=True)], pendingTextCount=1,
                       history=[dict(id=53, at='12-28 10:00', text='待恢复', tag='pending')]))
-assert panel.grip.get_style_context().has_class('pending')
+assert panel.view['pending']
 assert '1 段文字待插入' in panel.view['detail'] and '1 段录音待重试' in panel.view['detail']
 panel.build_menu()
 choices = {row.get_label():row.get_submenu() for row in panel.menu.get_children() if row.get_submenu()}
@@ -139,10 +139,10 @@ assert '可能误触' in choices['待处理录音（1）'].get_children()[0].get
 choices['标记文字已处理'].get_children()[0].activate()
 assert actions[-1] == {'action':'resolve-text','id':53}
 panel.on_message(dict(type='menu',nearLimit=True))
-assert panel.grip.get_style_context().has_class('full')
+assert panel.view['full']
 panel.on_message(dict(type='menu'))
-assert not panel.grip.get_style_context().has_class('pending')
-assert not panel.grip.get_style_context().has_class('full')
+assert not panel.view['pending']
+assert not panel.view['full']
 del actions[:]
 panel.build_menu()
 themes = next(row for row in panel.menu.get_children() if row.get_label().startswith('主题'))

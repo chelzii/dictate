@@ -1,12 +1,12 @@
 @property --glow-angle { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 
 /* One hue for the whole flow; states differ by brightness and motion, not colour. */
-.glow { --c: #a78bfa; --c2: #7c5cff; --ink: #ece8ff; }
-.glow[data-tone=violet] { --c: #a98bff; --c2: #7357ff; --ink: #efeaff; }
-.glow[data-tone=mint]   { --c: #4fe3a6; --c2: #1fb89a; --ink: #e6fff4; }
-.glow[data-tone=ice]    { --c: #62ccff; --c2: #4a78ff; --ink: #e6f6ff; }
-.glow[data-tone=rose]   { --c: #ff85bd; --c2: #d45cff; --ink: #ffeaf4; }
-.glow[data-tone=amber]  { --c: #ffbb63; --c2: #ff8245; --ink: #fff3e4; }
+:is(.glow, .glow-tab) { --c: #a78bfa; --c2: #7c5cff; --ink: #ece8ff; }
+:is(.glow, .glow-tab)[data-tone=violet] { --c: #a98bff; --c2: #7357ff; --ink: #efeaff; }
+:is(.glow, .glow-tab)[data-tone=mint]   { --c: #4fe3a6; --c2: #1fb89a; --ink: #e6fff4; }
+:is(.glow, .glow-tab)[data-tone=ice]    { --c: #62ccff; --c2: #4a78ff; --ink: #e6f6ff; }
+:is(.glow, .glow-tab)[data-tone=rose]   { --c: #ff85bd; --c2: #d45cff; --ink: #ffeaf4; }
+:is(.glow, .glow-tab)[data-tone=amber]  { --c: #ffbb63; --c2: #ff8245; --ink: #fff3e4; }
 
 .glow {
   --lv: 0; --power: .55;
@@ -31,7 +31,8 @@
 .glow-body {
   position: relative; overflow: hidden;
   display: flex; align-items: center; gap: 10px;
-  height: 44px; min-width: 228px; padding: 0 16px 0 12px; border-radius: 999px;
+  /* One width for every phase, so the capsule never jumps when recording starts. */
+  box-sizing: border-box; height: 44px; width: 264px; padding: 0 16px 0 12px; border-radius: 999px;
   background:
     linear-gradient(180deg, rgba(255,255,255,.11), rgba(255,255,255,.02) 45%, rgba(0,0,0,.12)),
     color-mix(in srgb, var(--c2) 16%, #12121b);
@@ -85,8 +86,11 @@
 .glow-text { display: flex; flex-direction: column; z-index: 1; line-height: 1.25; white-space: nowrap; }
 .glow-title { font-size: 13.5px; font-weight: 600; letter-spacing: .3px; color: var(--ink); }
 .glow[data-phase=idle] .glow-title, .glow[data-phase=cancelled] .glow-title { opacity: .65; font-weight: 500; }
-.glow-sub { font-size: 11px; line-height: 1.35; color: var(--c); display: none; white-space: normal; max-width: 250px; }
-.glow.has-sub .glow-sub { display: block; }
+.glow-sub, .glow-hint { font-size: 11px; line-height: 1.35; color: var(--c); display: none; white-space: normal; }
+.glow-sub:not(:empty), .glow-hint:not(:empty) { display: block; }
+.glow-hint { color: color-mix(in srgb, var(--ink) 60%, transparent); }
+.glow-hint b { color: var(--ink); font-weight: 600; }
+.glow-text { min-width: 0; flex: 1; }
 .glow.has-sub .glow-body { height: auto; min-height: 50px; padding-top: 7px; padding-bottom: 7px; box-sizing: border-box; border-radius: 24px; }
 .glow.has-sub .glow-aura, .glow.has-sub .glow-rim { border-radius: 24px; }
 
@@ -127,3 +131,34 @@
 .glow[data-phase=error] .glow-aura { animation: glow-alert 1.6s ease-in-out 2; }
 @keyframes glow-alert { 50% { box-shadow: 0 0 20px 2px var(--c), 0 5px 12px rgba(0,0,0,.4); } }
 @keyframes glow-shake { 25% { transform: translateX(-3px); } 75% { transform: translateX(3px); } }
+
+/* Docked: almost no margin on the screen side, so the capsule meets the edge. */
+body[data-edge=right] .glow { padding-right: 3px; } body[data-edge=left] .glow { padding-left: 3px; }
+body[data-edge=top] .glow { padding-top: 3px; } body[data-edge=bottom] .glow { padding-bottom: 3px; }
+body[data-edge=right] :is(.glow-aura, .glow-rim) { right: 3px; } body[data-edge=left] :is(.glow-aura, .glow-rim) { left: 3px; }
+body[data-edge=top] :is(.glow-aura, .glow-rim) { top: 3px; } body[data-edge=bottom] :is(.glow-aura, .glow-rim) { bottom: 3px; }
+
+/* Folded tab: dark glass flush with the screen edge, a line of the chosen colour inside. */
+.glow-tab { display: inline-flex; padding: 10px; }
+.glow-tab[data-edge=right] { padding-right: 0; } .glow-tab[data-edge=left] { padding-left: 0; }
+.glow-tab[data-edge=top] { padding-top: 0; } .glow-tab[data-edge=bottom] { padding-bottom: 0; }
+.glow-tab-body {
+  display: flex; align-items: center; justify-content: center; box-sizing: border-box;
+  background: linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.02)), color-mix(in srgb, var(--c2) 16%, #12121b);
+  border: 1px solid color-mix(in srgb, var(--c) 25%, rgba(255,255,255,.10));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--c) 30%, transparent), inset 0 1px 0 rgba(255,255,255,.14);
+  transition: box-shadow .25s;
+}
+.glow-tab[data-edge=right] .glow-tab-body, .glow-tab[data-edge=left] .glow-tab-body { width: 13px; height: 58px; }
+.glow-tab[data-edge=top] .glow-tab-body, .glow-tab[data-edge=bottom] .glow-tab-body { width: 58px; height: 13px; }
+.glow-tab[data-edge=right] .glow-tab-body { border-radius: 9px 0 0 9px; border-right: 0; }
+.glow-tab[data-edge=left] .glow-tab-body { border-radius: 0 9px 9px 0; border-left: 0; }
+.glow-tab[data-edge=top] .glow-tab-body { border-radius: 0 0 9px 9px; border-top: 0; }
+.glow-tab[data-edge=bottom] .glow-tab-body { border-radius: 9px 9px 0 0; border-bottom: 0; }
+.glow-tab i { border-radius: 2px; background: var(--c); box-shadow: 0 0 8px var(--c); opacity: .75; transition: opacity .25s; }
+.glow-tab:is([data-edge=right], [data-edge=left]) i { width: 3px; height: 26px; }
+.glow-tab:is([data-edge=top], [data-edge=bottom]) i { width: 26px; height: 3px; }
+.glow-tab.hover .glow-tab-body { box-shadow: 0 0 18px color-mix(in srgb, var(--c) 55%, transparent), inset 0 1px 0 rgba(255,255,255,.18); }
+.glow-tab.hover i { opacity: 1; }
+.glow-tab.pending i { background: #ffc469; box-shadow: 0 0 8px #ffc469; }
+.glow-tab.full i { background: #ff827c; box-shadow: 0 0 8px #ff827c; }

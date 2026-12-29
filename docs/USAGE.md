@@ -104,7 +104,7 @@
  "options": [{"key": "tone", "label": "颜色", "default": "a", "choices": [["a", "甲"], ["b", "乙"]]}]}
 ```
 
-`theme.js` 调用 `DictateThemes.register({id, mount(root, options)})`，`mount` 返回 `{update(state), destroy()}`。`state` 里有阶段、标题、按键提示、说明、计时、音量和录音进度，字段见 `native/dictate/web/host.js`，可参考 `native/dictate/themes/` 下的三个内置主题。主题四周留出透明边距给光晕和阴影，窗口按主题内容的大小自动收缩。
+`theme.js` 调用 `DictateThemes.register({id, mount(root, options), handle(root, options)})`。`mount` 画展开的胶囊，可选的 `handle` 画靠边收起时的小把手，都返回 `{update(state), destroy()}`；不提供 `handle` 时使用默认把手。展开、收起时的滑入滑出和窗口大小由程序处理，主题保持各阶段宽度一致即可。`state` 里有阶段、标题、按键提示、说明、计时、音量和录音进度，字段见 `native/dictate/web/host.js`，可参考 `native/dictate/themes/` 下的三个内置主题。主题四周留出透明边距给光晕和阴影，窗口按主题内容的大小自动收缩。
 
 ## 点击别处或切到其他网页继续工作
 

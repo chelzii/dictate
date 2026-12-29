@@ -3,10 +3,35 @@
 <head>
 <meta charset="utf-8">
 <style>
-  html, body { margin: 0; background: transparent; overflow: hidden; }
+  html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+  /* The window wraps #root; while it is larger (during an animation) #root stays on the docked side. */
   #root { position: absolute; left: 0; top: 0; width: max-content; }
+  body[data-edge=right] #root { left: auto; right: 0; top: 50%; translate: 0 -50%; }
+  body[data-edge=left] #root { top: 50%; translate: 0 -50%; }
+  body[data-edge=top] #root { left: 50%; translate: -50% 0; }
+  body[data-edge=bottom] #root { top: auto; bottom: 0; left: 50%; translate: -50% 0; }
+  /* The part sliding away leaves the layout, pinned to the docked side. */
+  .leaving { position: absolute; pointer-events: none; }
+  body[data-edge=right] .leaving { right: 0; top: 50%; translate: 0 -50%; }
+  body[data-edge=left] .leaving { left: 0; top: 50%; translate: 0 -50%; }
+  body[data-edge=top] .leaving { top: 0; left: 50%; translate: -50% 0; }
+  body[data-edge=bottom] .leaving { bottom: 0; left: 50%; translate: -50% 0; }
+  .gone { display: none; }
+
+  /* Default folded handle, used by themes without their own. */
+  .grip { box-sizing: border-box; display: flex; align-items: center; justify-content: center; background: #22272e; }
+  .grip i { border-radius: 2px; background: #71b89d; }
+  .grip.hover i { background: #a0f4ce; }
+  .grip.pending i { background: #ffc469; }
+  .grip.full i { background: #ff827c; }
+  .grip.left, .grip.right { width: 12px; height: 52px; }
+  .grip.left i, .grip.right i { width: 3px; height: 24px; }
+  .grip.top, .grip.bottom { width: 52px; height: 12px; }
+  .grip.top i, .grip.bottom i { width: 24px; height: 3px; }
+  .grip.left { border-radius: 0 8px 8px 0; } .grip.right { border-radius: 8px 0 0 8px; }
+  .grip.top { border-radius: 0 0 8px 8px; } .grip.bottom { border-radius: 8px 8px 0 0; }
 </style>
 <script src="host.js"></script>
 </head>
-<body><div id="root"></div></body>
+<body><div id="root"><div id="panel"></div><div id="handle" class="gone"></div></div></body>
 </html>

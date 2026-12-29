@@ -13,7 +13,7 @@ DictateThemes.register({
       <div class="glow-body">
         <div class="glow-light"></div><div class="glow-light b"></div><div class="glow-sweep"></div>
         <span class="glow-orb"></span><span class="glow-icon"></span>
-        <div class="glow-text"><span class="glow-title"></span><span class="glow-sub"></span></div>
+        <div class="glow-text"><span class="glow-title"></span><span class="glow-sub"></span><span class="glow-hint"></span></div>
         <div class="glow-wave">${'<i></i>'.repeat(14)}</div>
         <div class="glow-meta"><div class="glow-jobs"></div><span class="glow-time"></span><span class="glow-key"></span></div>
         <div class="glow-limit"><i></i></div>
@@ -34,10 +34,13 @@ DictateThemes.register({
           node.classList.remove('flash'); void node.offsetWidth;
           if (ICONS[phase]) node.classList.add('flash');
         }
+        // Key hints only take room when they ask for action, or while the pointer is on the capsule.
+        const hint = phase !== 'idle' && (s.hintImportant || s.hover) ? s.hint : '';
         node.classList.toggle('warn', !!s.warning);
-        node.classList.toggle('has-sub', !!s.detail);
+        node.classList.toggle('has-sub', !!(s.detail || hint));
         $('.glow-title').textContent = s.title;
         $('.glow-sub').textContent = s.detail;
+        $('.glow-hint').innerHTML = hint;
         node.style.setProperty('--lv', (phase === 'recording' ? s.level : 0).toFixed(3));
         if (phase === 'recording') {
           const levels = s.levels.slice(-bars.length);
@@ -45,8 +48,21 @@ DictateThemes.register({
           $('.glow-limit i').style.width = `${Math.min(100, s.progress * 100)}%`;
         }
         $('.glow-time').textContent = s.timerShown ? s.timer : '';
-        $('.glow-key').innerHTML = s.hint;
+        $('.glow-key').innerHTML = phase === 'idle' ? s.hint : '';
         $('.glow-jobs').innerHTML = phase === 'transcribing' && s.jobs > 1 ? '<i></i>'.repeat(Math.min(s.jobs, 5)) : '';
+      },
+      destroy() { node.remove(); },
+    };
+  },
+  // Docked and idle: a slim glass tab with the colour's light inside.
+  handle(root, opts) {
+    const node = DictateKit.el('div', 'glow-tab', '<div class="glow-tab-body"><i></i></div>');
+    node.dataset.tone = opts.tone || 'violet';
+    root.appendChild(node);
+    return {
+      update(s) {
+        node.dataset.edge = s.edge || 'right';
+        for (const name of ['hover', 'pending', 'full']) node.classList.toggle(name, !!s[name]);
       },
       destroy() { node.remove(); },
     };

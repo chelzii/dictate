@@ -56,22 +56,11 @@ HINT_SECONDS = 4          # key hints first, then the remaining time
 WARNING_SECONDS = 60
 BAR_COUNT = 14            # level history handed to themes; the classic meter shows the last five
 SNAP = 18                 # GTK logical pixels from the work area
-SLIDE = {'left': Gtk.StackTransitionType.SLIDE_LEFT, 'right': Gtk.StackTransitionType.SLIDE_RIGHT,
-         'top': Gtk.StackTransitionType.SLIDE_UP, 'bottom': Gtk.StackTransitionType.SLIDE_DOWN}
-OPPOSITE = {'left': 'right', 'right': 'left', 'top': 'bottom', 'bottom': 'top'}
+EDGES = ('left', 'right', 'top', 'bottom')
 
 CSS = '''
 window {background-color:transparent;}
 window.solid {background-color:#1d1f25;}
-#grip {background-color:#22272e;}
-#grip.left {border-radius:0 8px 8px 0;}
-#grip.right {border-radius:8px 0 0 8px;}
-#grip.top {border-radius:0 0 8px 8px;}
-#grip.bottom {border-radius:8px 8px 0 0;}
-#grip-line {background-color:#71b89d;border-radius:2px;}
-#grip.hover #grip-line {background-color:#a0f4ce;}
-#grip.pending #grip-line {background-color:#ffc469;}
-#grip.full #grip-line {background-color:#ff827c;}
 menu.dictate-menu menuitem {padding:6px 12px;}
 menu.dictate-menu menuitem label {
   font-family:"Noto Sans CJK SC","Source Han Sans SC","WenQuanYi Micro Hei",sans-serif;
@@ -110,6 +99,26 @@ def plain(markup):
     return html.unescape(re.sub('<[^>]+>', '', markup))
 
 
+class Frame(Gtk.EventBox):
+    """Asks for exactly the size the theme page reported. A WebKit view on its own keeps
+    requesting the largest size it ever had, so the window would never shrink back."""
+    def __init__(self):
+        super().__init__()
+        self.set_visible_window(False)
+        self.size = (1, 1)
+
+    def set_size(self, width, height):
+        if (width, height) != self.size:
+            self.size = (width, height)
+            self.queue_resize()
+
+    def do_get_preferred_width(self):
+        return self.size[0], self.size[0]
+
+    def do_get_preferred_height(self):
+        return self.size[1], self.size[1]
+
+
 class Capsule:
     def __init__(self):
         self.phase = 'idle'
@@ -128,7 +137,7 @@ class Capsule:
         # What the theme draws. Text is decided here so every theme shows the same guidance.
         self.view = dict(phase='idle', title='', hint='', detail='', timer='', timerShown=False, warning=False,
                          inputWarning=False, busy=False, hover=False, level=0.0, levels=self.levels, progress=0.0,
-                         jobs=0, solid=False)
+                         jobs=0, solid=False, hintImportant=False, edge=None, folded=False, pending=False, full=False)
         self.page_ready = False
         self.sized = False
         self.theme = None          # (id, options) currently requested from the page
@@ -149,11 +158,14 @@ class Capsule:
         try:
             saved = json.loads(POSITION_FILE.read_text())
             self.saved_position = int(saved['x']), int(saved['y'])
-            if saved.get('edge') in SLIDE:
+            if saved.get('edge') in EDGES:
                 self.edge = saved['edge']
                 self.anchor = self.saved_position
         except (OSError, ValueError, KeyError, TypeError):
             self.saved_position = None
+        # A docked panel starts as its handle, so it never flashes the full capsule first.
+        self.folded = bool(self.edge)
+        self.view.update(edge=self.edge, folded=self.folded)
         self.build()
 
     # ---- widgets -----------------------------------------------------------------------------
@@ -181,18 +193,15 @@ class Capsule:
         # The whole capsule is the drag handle; the transparent margin leaves room for the shadow.
         box = self.event_box = Gtk.EventBox()
         box.set_visible_window(False)
-        box.set_above_child(True)  # The stack has its own GDK window during transitions.
+        box.set_above_child(True)  # The web view has its own GDK window.
         w.add(box)
         box.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK
                        | Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK
                        | Gdk.EventMask.LEAVE_NOTIFY_MASK)
-        # Shrink the actual window so the hidden part cannot eat clicks or cover a second screen.
-        self.stack = Gtk.Stack()
-        self.stack.set_homogeneous(False)
-        self.stack.set_interpolate_size(True)
-        self.stack.set_transition_duration(150)
-        box.add(self.stack)
-        # The web view draws the theme. It never takes focus or pointer input: the event box above
+        # The window wraps what the theme shows, so hidden space cannot eat clicks or cover a second screen.
+        self.frame = Frame()
+        box.add(self.frame)
+        # The web view draws the theme, including the folded handle and the slide between the two. It never takes focus or pointer input: the event box above
         # it owns dragging, clicks and the menu.
         content = WebKit2.UserContentManager()
         content.register_script_message_handler('dictate')
@@ -201,20 +210,8 @@ class Capsule:
         web.set_can_focus(False)
         web.set_background_color(Gdk.RGBA(0, 0, 0, 0))
         web.get_settings().set_allow_file_access_from_file_urls(True)
-        web.set_size_request(1, 1)
         self.view['solid'] = not composited
-        # Let the stack clip the page instead of squeezing it down to grip width.
-        wrap = Gtk.Box()
-        wrap.pack_start(web, True, True, 0)
-        self.stack.add_named(wrap, 'panel')
-        self.grip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.grip.set_name('grip')
-        self.grip_line = Gtk.Box()
-        self.grip_line.set_name('grip-line')
-        self.grip_line.set_halign(Gtk.Align.CENTER)
-        self.grip_line.set_valign(Gtk.Align.CENTER)
-        self.grip.pack_start(self.grip_line, True, True, 0)
-        self.stack.add_named(self.grip, 'grip')
+        self.frame.add(web)
         web.load_uri(HOST_PAGE.as_uri())
 
         box.connect('button-press-event', self.on_press)
@@ -224,7 +221,6 @@ class Capsule:
         box.connect('leave-notify-event', self.on_hover)
         w.connect('realize', lambda *_: self.set_cursor('grab'))
         w.connect('size-allocate', self.on_size)
-        self.stack.connect('notify::transition-running', self.after_slide)
         screen.connect('monitors-changed', lambda *_: GLib.idle_add(self.keep_on_screen))
         self.menu = Gtk.Menu()
         self.menu.get_style_context().add_class('dictate-menu')
@@ -397,12 +393,8 @@ class Capsule:
         if not self.drag:
             previous = self.pos
             self.place(allocation.width, allocation.height)
-            if self.pos != previous and not self.stack.get_transition_running():
+            if self.pos != previous:
                 self.snapshot()
-
-    def after_slide(self, stack, _):
-        if not stack.get_transition_running():
-            GLib.idle_add(self.keep_on_screen)
 
     def keep_on_screen(self):
         if not self.drag:
@@ -411,18 +403,11 @@ class Capsule:
         return False
 
     def fold(self, folded):
-        if folded:
-            vertical = self.edge in ('left', 'right')
-            self.grip.set_size_request(12 if vertical else 52, 52 if vertical else 12)
-            self.grip_line.set_size_request(3 if vertical else 24, 24 if vertical else 3)
-            context = self.grip.get_style_context()
-            for side in SLIDE:
-                context.remove_class(side)
-            context.add_class(self.edge)
+        # The page swaps capsule and handle and reports the new size; placement follows on_size.
         self.folded = folded
-        direction = self.edge if folded else OPPOSITE.get(self.edge)
-        self.stack.set_visible_child_full('grip' if folded else 'panel',
-                                          SLIDE.get(direction, Gtk.StackTransitionType.NONE))
+        if (self.view['folded'], self.view['edge']) != (folded, self.edge):
+            self.view.update(folded=folded, edge=self.edge)
+            self.render()
         GLib.idle_add(self.keep_on_screen)
 
     def drop(self, pointer):
@@ -430,17 +415,14 @@ class Capsule:
         width, height = self.window.get_size()
         x, y = self.pos
         self.edge = edge_at(area, x, y, width, height, pointer)
+        self.view['edge'] = self.edge
+        self.render()
         if self.edge:
             # Store a point inside the chosen monitor, even along a shared screen boundary.
             self.anchor = bounded(area, x + width // 2, y + height // 2, 1, 1, self.edge)
             saved = dict(x=self.anchor[0], y=self.anchor[1], edge=self.edge)
         else:
             self.anchor = None
-            if self.folded:
-                size = self.web.get_preferred_size().natural_size
-                x += (width - size.width) // 2
-                y += (height - size.height) // 2
-                self.move_to(bounded(area, x, y, size.width, size.height))
             saved = dict(zip('xy', self.pos))
         POSITION_FILE.write_text(json.dumps(saved))
         if self.phase == 'idle':
@@ -507,8 +489,6 @@ class Capsule:
     def dim(self):
         # Idle text recedes unless the pointer is on the capsule.
         hover = bool(self.hovered or self.drag)
-        context = self.grip.get_style_context()
-        (context.add_class if hover else context.remove_class)('hover')
         if self.view['hover'] != hover:
             self.view['hover'] = hover
             self.render()
@@ -526,7 +506,7 @@ class Capsule:
         elif kind == 'size':
             width, height = int(message['width']), int(message['height'])
             if width and height:
-                self.web.set_size_request(width, height)
+                self.frame.set_size(width, height)
                 self.window.resize(1, 1)
                 if not self.sized:
                     self.sized = True
@@ -692,7 +672,7 @@ class Capsule:
         if phase == 'done' and status.startswith('已请求粘贴'):
             title = '已请求粘贴，请核对'
         recording = phase == 'recording'
-        view.update(phase=phase, title=title, busy=phase in BUSY, jobs=max(1, len(self.tasks)) if phase == 'transcribing' else 0)
+        view.update(phase=phase, title=title, busy=phase in BUSY, hintImportant=phase == 'error', jobs=max(1, len(self.tasks)) if phase == 'transcribing' else 0)
         if entering_recording:
             self.record_started = time.monotonic() - message.get('elapsedMs', 0) / 1000
             self.levels = [0.0] * BAR_COUNT
@@ -753,9 +733,6 @@ class Capsule:
             self.window.hide()
         else:
             if not self.drag or self.phase != 'idle':
-                if not self.window.get_visible():
-                    # Restore the saved side before mapping, without flashing a full window.
-                    self.stack.show_all()
                 self.fold(bool(self.edge) and self.phase == 'idle')
             self.window.show_all()
 
@@ -778,9 +755,8 @@ class Capsule:
             self.near_limit = bool(message.get('nearLimit'))
             self.limit_reason = message.get('limitReason', '')
             self.pending_count = message.get('pendingTextCount', 0)
-            style = self.grip.get_style_context()
-            for name, enabled in [('pending', self.pending_count or self.clips), ('full', self.full or self.near_limit)]:
-                (style.add_class if enabled else style.remove_class)(name)
+            self.view.update(pending=bool(self.pending_count or self.clips), full=self.full or self.near_limit)
+            self.render()
             if not self.full:
                 self.blocked = False
             if self.phase == 'transcribing':

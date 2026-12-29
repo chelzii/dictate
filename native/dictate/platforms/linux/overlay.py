@@ -150,6 +150,7 @@ class Capsule:
         self.pos = (0, 0)          # window position
         self.box = (0, 0, 1, 1)    # capsule (or handle) rectangle inside the window, from the page
         self.spot = None           # undocked capsule position
+        self.settled = None        # (position, size) already re-requested after a configure
         self.folded = False
         self.edge = None
         self.anchor = None
@@ -223,6 +224,7 @@ class Capsule:
         box.connect('leave-notify-event', self.on_hover)
         w.connect('realize', lambda *_: self.set_cursor('grab'))
         w.connect('size-allocate', self.on_size)
+        w.connect('configure-event', self.on_configure)
         screen.connect('monitors-changed', lambda *_: GLib.idle_add(self.keep_on_screen))
         self.menu = Gtk.Menu()
         self.menu.get_style_context().add_class('dictate-menu')
@@ -401,6 +403,23 @@ class Capsule:
             self.place()
             if self.pos != previous:
                 self.snapshot()
+
+    def on_configure(self, window, event):
+        # The window manager keeps windows on screen: a move asked for while the window still had
+        # its larger size (e.g. the docked capsule folding into its handle) can be pushed back and
+        # then kept after the shrink. Once a configure arrives, check where it ended up.
+        if self.positioned and not self.drag:
+            GLib.idle_add(self.settle_position)
+        return False
+
+    def settle_position(self):
+        gdk = self.window.get_window()
+        if gdk and not self.drag:
+            key = (self.pos, tuple(self.window.get_size()))
+            if tuple(gdk.get_origin()[1:]) != self.pos and key != self.settled:
+                self.settled = key      # one retry per position and size, never a tug of war
+                self.window.move(*self.pos)
+        return False
 
     def keep_on_screen(self):
         if not self.drag:

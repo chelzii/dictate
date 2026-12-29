@@ -173,6 +173,17 @@ assert choices['宠物'].get_active() and choices['小兔'].get_active() and not
 choices['小蛙'].set_active(True)
 assert actions[-1] == {'action': 'setting', 'key': 'themeOptions',
                        'value': {'glow': {'tone': 'mint'}, 'pet': {'pet': 'frog'}}}, actions
+# A window manager may push back a move made before a shrink; the panel asks once more.
+moves = []
+class Clamped:
+    def get_origin(self):
+        return 1, 237, 300
+panel.positioned, panel.pos = True, (500, 300)
+panel.window.get_window = lambda: Clamped()
+panel.window.move = lambda *pos: moves.append(pos)
+panel.settle_position()
+panel.settle_position()
+assert moves == [(500, 300)], moves
 """], env=env, check=True, timeout=15)
     print('PASS GTK menu groups pending work, acts on entries by id and switches themes', flush=True)
     proc, win = launch()

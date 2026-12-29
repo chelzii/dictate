@@ -1,5 +1,5 @@
 .pet-bunny .b-all { animation: pet-breathe 3.2s ease-in-out infinite; }
-.pet-bunny .b-sq { transform-origin: 50% 100%; }
+.pet-bunny .b-sq { transform-origin: 50% 100%; transition: transform .1s linear; }
 .pet-bunny .b-ear { transform-origin: 50% 100%; transition: transform .3s cubic-bezier(.3,1.5,.5,1); }
 .pet-bunny .b-ear-l { transform: rotate(-9deg); }
 .pet-bunny .b-ear-r { transform: rotate(9deg); }
@@ -8,11 +8,11 @@
 .pet-bunny .b-cheeks { transform-origin: 50% 50%; }
 
 /* idle: lop ears, asleep */
-.pet-bunny[data-phase=idle] .b-all { animation: pet-breathe 4.6s steps(10) infinite; }
+.pet-bunny[data-phase=idle] .b-all { animation-duration: 4.6s; }
 .pet-bunny[data-phase=idle] .b-ear-l { transform: rotate(-58deg) scaleY(.88); }
 .pet-bunny[data-phase=idle] .b-ear-r { transform: rotate(58deg) scaleY(.88); }
 .pet-bunny[data-phase=idle] :is(.b-sleep, .z) { display: inline; }
-.pet-bunny[data-phase=idle] .z { animation: pet-float-z 2.8s steps(8) infinite; }
+.pet-bunny[data-phase=idle] .z { animation: pet-float-z 2.8s ease-in-out infinite; }
 
 /* starting: ears spring up one after the other */
 .pet-bunny[data-phase=starting] :is(.b-open, .b-mouth) { display: inline; }
@@ -26,11 +26,11 @@
 /* recording: right ear turns toward the voice, body bounces with it */
 .pet-bunny[data-phase=recording] :is(.b-open, .b-mouth, .b-waves) { display: inline; }
 .pet-bunny[data-phase=recording] .b-sq { transform: scale(calc(1 - var(--lv) * .05), calc(1 + var(--lv) * .11)); }
-.pet-bunny[data-phase=recording] .b-ear { transition: none; }
+.pet-bunny[data-phase=recording] .b-ear { transition: transform .1s linear; }
 .pet-bunny[data-phase=recording] .b-ear-l { transform: rotate(calc(-9deg - var(--lv) * 10deg)); }
 .pet-bunny[data-phase=recording] .b-ear-r { transform: rotate(calc(12deg + var(--lv) * 28deg)); }
 .pet-bunny[data-phase=recording] .b-look { transform: translateX(1.2px); }
-.pet-bunny .b-waves { stroke: var(--c); opacity: calc(.15 + var(--lv) * 1.1); }
+.pet-bunny .b-waves { stroke: var(--c); opacity: calc(.15 + var(--lv) * 1.1); transition: opacity .1s linear; }
 
 /* transcribing: nibbles a carrot down, bite by bite */
 .pet-bunny[data-phase=transcribing] :is(.b-open, .b-chew, .b-carrot, .b-crumbs) { display: inline; }

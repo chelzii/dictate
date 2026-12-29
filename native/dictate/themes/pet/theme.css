@@ -17,22 +17,18 @@
 .pet[data-phase=idle] .pet-ring .track, .pet[data-phase=cancelled] .pet-ring .track { stroke: rgba(255,255,255,.2); }
 .pet[data-phase=recording] .pet-ring .track, .pet[data-phase=transcribing] .pet-ring .track { stroke: rgba(255,255,255,.14); }
 .pet-ring .prog { stroke: var(--c); stroke-width: 2; stroke-linecap: round; transform: rotate(-90deg); transform-origin: center;
-  filter: drop-shadow(0 0 3px var(--c)); transition: opacity .3s; opacity: 0; }
+  filter: drop-shadow(0 0 3px var(--c)); transition: stroke-dashoffset .3s linear, opacity .3s; opacity: 0; }
 .pet[data-phase=recording] .pet-ring .prog { opacity: 1; }
 .pet[data-phase=transcribing] .pet-ring .prog { opacity: .9; animation: pet-orbit 1.4s linear infinite; }
 @keyframes pet-orbit { to { transform: rotate(270deg); } }
 
-.pet-svg { position: absolute; inset: 2px; width: 48px; height: 48px; overflow: visible; transition: opacity .4s; }
-/* A static glow behind the pet; a filter on the animated drawing would repaint every frame. */
-.pet-stage::before { content: ''; position: absolute; inset: 4px; border-radius: 50%;
-  background: radial-gradient(closest-side, color-mix(in srgb, var(--c) 38%, transparent), transparent); transition: opacity .4s; }
+.pet-svg { position: absolute; inset: 2px; width: 48px; height: 48px; overflow: visible;
+  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--c) 50%, transparent)); }
 .pet-svg * { transform-box: fill-box; }
-.pet[data-phase=idle] .pet-svg { opacity: .82; }
-.pet[data-phase=idle] .pet-stage::before { opacity: .45; }
+.pet[data-phase=idle] .pet-svg { filter: drop-shadow(0 0 3px color-mix(in srgb, var(--c) 30%, transparent)) saturate(.8) brightness(.88); }
 .pet-svg .f { display: none; }
 
-/* shared motions any pet can use. Idle loops use steps(): the panel idles on screen all day,
-   and a few updates a second keep a sleeping pet alive at a fraction of the cost. */
+/* shared motions any pet can use */
 .pet-all { transform-origin: 50% 100%; }
 @keyframes pet-breathe { 50% { transform: scale(1.03, .97); } }
 @keyframes pet-shake { 25% { transform: translateX(-2px) rotate(-4deg); } 75% { transform: translateX(2px) rotate(4deg); } }

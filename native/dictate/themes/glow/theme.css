@@ -8,8 +8,6 @@
 .glow[data-tone=rose]   { --c: #ff85bd; --c2: #d45cff; --ink: #ffeaf4; }
 .glow[data-tone=amber]  { --c: #ffbb63; --c2: #ff8245; --ink: #fff3e4; }
 
-/* Level-driven properties have no transitions: the daemon already sends ~14 updates a second,
-   and a transition would keep the page repainting at the display rate for the whole recording. */
 .glow {
   --lv: 0; --power: .55;
   position: relative; display: inline-flex; padding: 18px;
@@ -28,6 +26,7 @@
   position: absolute; inset: 18px; border-radius: 999px;
   box-shadow: 0 0 calc(6px + var(--power) * 16px) calc(var(--power) * 1px) color-mix(in srgb, var(--c) calc(var(--power) * 60%), transparent),
               0 5px 12px rgba(0,0,0,.4);
+  transition: box-shadow .12s linear;
 }
 .glow-body {
   position: relative; overflow: hidden;
@@ -41,20 +40,18 @@
   transition: height .35s, border-radius .35s;
 }
 .glow-body::after { /* grain */
-  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: .05;
+  content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: .09; mix-blend-mode: overlay;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 .glow-light {
   position: absolute; width: 150px; height: 90px; left: -30px; top: -24px; pointer-events: none;
-  background: radial-gradient(closest-side, color-mix(in srgb, var(--c) 60%, transparent), color-mix(in srgb, var(--c) 18%, transparent) 60%, transparent);
-  opacity: calc(.2 + var(--power) * .7);
-  animation: glow-drift 7s steps(60) infinite alternate;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--c) 65%, transparent), transparent);
+  filter: blur(6px); opacity: calc(.2 + var(--power) * .7);
+  animation: glow-drift 7s ease-in-out infinite alternate; transition: opacity .12s linear;
 }
 .glow-light.b { left: auto; right: -40px; top: 8px; width: 130px;
   background: radial-gradient(closest-side, color-mix(in srgb, var(--c2) 60%, transparent), transparent);
   animation-duration: 9s; animation-direction: alternate-reverse; opacity: calc(var(--power) * .6); }
-/* Idle stays still: the panel sits on screen all day. */
-.glow:is([data-phase=idle], [data-phase=cancelled]) .glow-light { animation-play-state: paused; }
 @keyframes glow-drift { from { transform: translateX(0); } to { transform: translateX(60px); } }
 
 /* A band of light sweeping across the glass while text is being produced. */
@@ -63,7 +60,6 @@
   background-size: 250% 100%; }
 .glow[data-phase=transcribing] .glow-sweep { opacity: 1; animation: glow-sweep 1.9s ease-in-out infinite; }
 .glow[data-phase=starting] .glow-sweep { opacity: 1; animation: glow-sweep .8s ease-out; }
-.glow:is([data-phase=cancelling], [data-phase=closing]) .glow-rim { opacity: .6; animation: glow-spin 1.8s linear infinite; }
 @keyframes glow-sweep { from { background-position: 120% 0; } to { background-position: -30% 0; } }
 
 .glow-rim {
@@ -74,12 +70,14 @@
   transition: opacity .3s;
 }
 .glow[data-phase=transcribing] .glow-rim { opacity: 1; animation: glow-spin 1.8s linear infinite; }
+.glow:is([data-phase=cancelling], [data-phase=closing]) .glow-rim { opacity: .6; animation: glow-spin 1.8s linear infinite; }
 @keyframes glow-spin { to { --glow-angle: 360deg; } }
 
 .glow-orb { flex: none; width: 10px; height: 10px; border-radius: 50%; position: relative; z-index: 1;
   background: radial-gradient(circle at 35% 35%, #fff, var(--c) 60%); box-shadow: 0 0 10px var(--c), 0 0 2px #fff; }
-.glow[data-phase=idle] .glow-orb { opacity: .6; box-shadow: 0 0 5px var(--c); }
-.glow[data-phase=recording] .glow-orb { animation: glow-pulse 1.3s steps(12) infinite; }
+.glow[data-phase=idle] .glow-orb { opacity: .55; box-shadow: 0 0 5px var(--c); animation: glow-breathe 3.6s ease-in-out infinite; }
+@keyframes glow-breathe { 50% { opacity: .9; } }
+.glow[data-phase=recording] .glow-orb { animation: glow-pulse 1.3s ease-out infinite; }
 .glow.warn .glow-orb { animation-duration: .6s; }
 @keyframes glow-pulse { 0% { box-shadow: 0 0 10px var(--c), 0 0 0 0 color-mix(in srgb, var(--c) 70%, transparent); }
                         100% { box-shadow: 0 0 10px var(--c), 0 0 0 8px transparent; } }
@@ -95,10 +93,9 @@
 .glow-wave { display: none; align-items: center; gap: 2.5px; height: 22px; z-index: 1; margin-left: 2px; }
 .glow[data-phase=recording] .glow-wave { display: flex; }
 .glow-wave i { width: 2.5px; border-radius: 2px; height: 3px; background: linear-gradient(#fff, var(--c) 40%, var(--c2));
-  box-shadow: 0 0 6px color-mix(in srgb, var(--c) 70%, transparent); }
+  box-shadow: 0 0 6px color-mix(in srgb, var(--c) 70%, transparent); transition: height .09s linear; }
 
 .glow-meta { margin-left: auto; padding-left: 10px; z-index: 1; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-
 .glow-time:empty, .glow-key:empty { display: none; }
 .glow-time { font: 500 12.5px "JetBrains Mono", "Ubuntu Mono", monospace; color: var(--c); }
 .glow-key { white-space: pre; font-size: 10.5px; color: color-mix(in srgb, var(--ink) 55%, transparent); }
@@ -117,7 +114,7 @@
 .glow-limit { position: absolute; left: 16px; right: 16px; bottom: 3px; height: 2px; border-radius: 2px;
   background: color-mix(in srgb, var(--c) 12%, transparent); display: none; z-index: 1; }
 .glow-limit i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--c2), var(--c));
-  box-shadow: 0 0 6px var(--c); }
+  box-shadow: 0 0 6px var(--c); transition: width .3s linear; }
 .glow[data-phase=recording] .glow-limit { display: block; }
 .glow.warn .glow-limit i { animation: glow-blink .8s ease-in-out infinite; }
 

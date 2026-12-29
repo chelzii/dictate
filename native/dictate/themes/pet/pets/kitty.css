@@ -6,13 +6,15 @@
 .pet-kitty .k-blink { transform-origin: 50% 50%; animation: pet-blink 4.4s infinite; }
 .pet-kitty .k-look { transition: transform .3s; }
 
-/* idle: a loaf, tail tip twitching */
+/* idle: a loaf, tail tip twitching, one ear flicks now and then */
 .pet-kitty[data-phase=idle] :is(.k-sleep, .z) { display: inline; }
-.pet-kitty[data-phase=idle] .k-all { animation: pet-breathe 4.8s steps(10) infinite; }
+.pet-kitty[data-phase=idle] .k-all { animation-duration: 4.8s; }
 .pet-kitty[data-phase=idle] .k-sq { transform: scale(1.07, .9); }
-.pet-kitty[data-phase=idle] .k-tail { animation: k-tail-idle 3.4s steps(8) infinite; }
-.pet-kitty[data-phase=idle] .z { animation: pet-float-z 2.8s steps(8) infinite; }
+.pet-kitty[data-phase=idle] .k-tail { animation: k-tail-idle 3.4s ease-in-out infinite; }
+.pet-kitty[data-phase=idle] .k-ear-r { animation: k-flick 4.2s infinite; }
+.pet-kitty[data-phase=idle] .z { animation: pet-float-z 2.8s ease-in-out infinite; }
 @keyframes k-tail-idle { 0%, 100% { transform: rotate(30deg); } 50% { transform: rotate(18deg); } }
+@keyframes k-flick { 0%, 86%, 100% { transform: none; } 90% { transform: rotate(16deg); } 94% { transform: rotate(-4deg); } }
 
 /* starting: big stretch and a yawn */
 .pet-kitty[data-phase=starting] :is(.k-sleep, .k-yawn) { display: inline; }
@@ -21,11 +23,11 @@
 
 /* recording: big pupils, ears forward, tail swishing with the voice */
 .pet-kitty[data-phase=recording] :is(.k-big, .k-mouth) { display: inline; }
-.pet-kitty[data-phase=recording] .k-sq { transform: scale(calc(1 - var(--lv) * .04), calc(1 + var(--lv) * .09)); transition: none; }
-.pet-kitty[data-phase=recording] .k-ear { transition: none; }
+.pet-kitty[data-phase=recording] .k-sq { transform: scale(calc(1 - var(--lv) * .04), calc(1 + var(--lv) * .09)); transition: transform .1s linear; }
+.pet-kitty[data-phase=recording] .k-ear { transition: transform .1s linear; }
 .pet-kitty[data-phase=recording] .k-ear-l { transform: rotate(calc(var(--lv) * 12deg)); }
 .pet-kitty[data-phase=recording] .k-ear-r { transform: rotate(calc(var(--lv) * -12deg)); }
-.pet-kitty[data-phase=recording] .k-tail { transform: rotate(calc(-6deg - var(--lv) * 38deg)); transition: none; }
+.pet-kitty[data-phase=recording] .k-tail { transform: rotate(calc(-6deg - var(--lv) * 38deg)); transition: transform .12s linear; }
 
 /* transcribing: plays with a yarn ball */
 .pet-kitty[data-phase=transcribing] :is(.k-open, .k-mouth, .k-yarn, .k-paw) { display: inline; }

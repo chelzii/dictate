@@ -1,4 +1,4 @@
-// 小猫: curls into a loaf to sleep (tail tip twitching), stretches and yawns awake, big pupils and a swishing
+// 小猫: curls into a loaf to sleep, stretches and yawns awake, big pupils and a swishing
 // tail while listening, bats a yarn ball while transcribing, puffs up when something goes wrong.
 (() => {
   const spikes = (() => {

@@ -2,7 +2,15 @@
 
 ## 环境
 
-在 Ubuntu 桌面终端运行 `echo "$XDG_SESSION_TYPE"`，预期输出为 `x11`。Wayland 暂不支持。准备 Python 3.10+、Google Chrome 118+ 和已登录且可以手动听写的 ChatGPT 网页。以下系统依赖使用 apt 安装，听写安装器请用当前桌面用户运行。
+安装前，先在 Chrome 登录 ChatGPT，确认网页听写能正常返回文字。dictate 复用这一登录状态，无需配置 API 密钥。
+
+| 项目 | 要求 |
+| --- | --- |
+| 桌面 | Linux X11，主要在 Ubuntu 验证。Wayland、Windows 和 macOS 尚未适配 |
+| 浏览器 | Google Chrome 118+，允许加载已解压的扩展程序 |
+| 运行环境 | Python 3.10+、GTK 3、WebKitGTK 4.1。按下即录使用 PipeWire，桌面回填使用 AT-SPI |
+
+以下以 Ubuntu 为例。在桌面终端运行 `echo "$XDG_SESSION_TYPE"`，确认输出为 `x11`。用 apt 安装系统依赖后，返回当前桌面用户运行听写安装器。
 
 ```bash
 sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin fonts-noto-cjk

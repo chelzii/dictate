@@ -6,7 +6,6 @@
   padding: 9px 15px 9px 13px; box-shadow: 0 3px 8px rgba(0,0,0,.40);
 }
 .classic.solid .classic-panel { border-radius: 0; box-shadow: none; }
-.classic.has-detail .classic-panel { border-radius: 14px; }
 .classic.warning .classic-panel { border-color: rgba(242,184,75,.75); }
 
 .classic-row { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
@@ -36,6 +35,3 @@
 .classic-hint { margin-left: auto; padding-left: 6px; font-size: 11px; color: rgba(238,240,244,.55); white-space: pre; }
 .classic.warning :is(.classic-hint, .classic-timer) { color: #f2b84b; }
 .classic[data-phase=error] .classic-hint { color: #9ec3ff; }
-.classic-detail { font-size: 11px; color: rgba(238,240,244,.72); margin-left: 24px; max-width: 264px; white-space: normal; }
-.classic-detail:empty { display: none; }
-.classic:is(.warning, .input-warning) .classic-detail { color: #f2b84b; }

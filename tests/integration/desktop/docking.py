@@ -50,6 +50,13 @@ def check(screen, cache):
         time.sleep(.3)
 
     def drag(to=None):
+        # A note bubble fades out before the window shrinks back to the capsule; grab after that.
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            g = win.get_geometry()
+            if json.loads(hud.read_text())['box'][2:] == [g.width, g.height]:
+                break
+            time.sleep(.03)
         g = win.get_geometry()
         x, y = g.x + g.width // 2, g.y + g.height // 2
         xtest.fake_input(d, X.MotionNotify, x=x, y=y)
@@ -97,6 +104,10 @@ from dictate.platforms.linux import overlay
 actions = []
 overlay.send = actions.append
 panel = overlay.Capsule()
+def find(menu, text):
+    return next(row for row in menu.get_children() if text in (row.get_label() or ''))
+def entries(menu):
+    return [row for row in menu.get_children() if row.get_submenu()]
 clips = [dict(id=k, at='10:00', seconds=32, reason='网络中断', busy=False) for k in ('second','first')]
 panel.on_message(dict(type='menu', clips=clips, history=[dict(id=42, at='10:00', text='样例', tag='candidate')]))
 assert not panel.menu.get_children()
@@ -121,10 +132,10 @@ panel.on_message(dict(phase='error',retryAudio=True,fix='review-draft'))
 assert panel.fix == 'open-backend' and '查看听写页' in overlay.plain(panel.view['hint'])
 panel.on_message(dict(phase='error',retryAudio=True,fix='focus-target'))
 assert panel.fix is None and '切回目标框' in overlay.plain(panel.view['hint'])
-rows = items[0].get_submenu().get_children()
-rows[1].get_submenu().get_children()[0].activate()
-rows[0].get_submenu().get_children()[1].activate()
-items[2].get_submenu().get_children()[0].activate()
+todo = entries(next(row for row in items if '待办（3）' in (row.get_label() or '')).get_submenu())
+todo[1].get_submenu().get_children()[0].activate()
+todo[0].get_submenu().get_children()[1].activate()
+todo[2].get_submenu().get_children()[0].activate()
 assert actions == [{'action':'retry-audio','audioId':'first'},
                    {'action':'discard-audio','audioId':'second'},
                    {'action':'copy','id':42}], actions
@@ -134,9 +145,11 @@ panel.on_message(dict(type='menu', clips=[dict(clips[0],short=True)], pendingTex
 assert panel.view['pending']
 assert '1 段文字待插入' in panel.view['detail'] and '1 段录音待重试' in panel.view['detail']
 panel.build_menu()
-choices = {row.get_label():row.get_submenu() for row in panel.menu.get_children() if row.get_submenu()}
-assert '可能误触' in choices['待处理录音（1）'].get_children()[0].get_label()
-choices['标记文字已处理'].get_children()[0].activate()
+todo = entries(find(panel.menu, '待办（2）').get_submenu())
+assert '可能误触' in todo[0].get_label()
+text = todo[1].get_submenu().get_children()
+assert [row.get_label() for row in text] == ['复制', '标记已处理']
+text[1].activate()
 assert actions[-1] == {'action':'resolve-text','id':53}
 panel.on_message(dict(type='menu',nearLimit=True))
 assert panel.view['full']
@@ -145,23 +158,23 @@ assert not panel.view['pending']
 assert not panel.view['full']
 del actions[:]
 panel.build_menu()
-themes = next(row for row in panel.menu.get_children() if row.get_label().startswith('主题'))
-assert themes.get_label() == '主题 · 经典', themes.get_label()
-choices = {row.get_label(): row for row in themes.get_submenu().get_children()}
-assert {'经典', '浮光', '宠物'} <= set(choices) and choices['经典'].get_active()
+top = [row.get_label() for row in panel.menu.get_children() if row.get_label()]
+assert top == ['复制上次结果', '最近转写', '外观', '设置', '关闭听写'], top
+settings = [row.get_label() for row in find(panel.menu, '设置').get_submenu().get_children() if row.get_label()]
+assert settings == ['按下 F9 立即录音', '只复制，不自动粘贴', '停顿 3 秒自动结束', '提示音', '打开听写专用页（排查用）'], settings
+choices = {row.get_label(): row for row in find(panel.menu, '外观').get_submenu().get_children() if row.get_label()}
+assert {'经典', '浮光', '宠物', '空闲时自动隐藏'} <= set(choices) and choices['经典'].get_active()
 choices['浮光'].set_active(True)
 assert actions[-1] == {'action': 'setting', 'key': 'theme', 'value': 'glow'}, actions
 panel.on_message(dict(type='menu', settings={'theme': 'pet', 'themeOptions': {'glow': {'tone': 'mint'}}}))
 panel.build_menu()
-themes = next(row for row in panel.menu.get_children() if row.get_label().startswith('主题'))
-assert themes.get_label() == '主题 · 宠物'
-choices = {row.get_label(): row for row in themes.get_submenu().get_children()}
-assert choices['小兔'].get_active() and not choices['宠物形象'].get_sensitive()
+choices = {row.get_label(): row for row in find(panel.menu, '外观').get_submenu().get_children() if row.get_label()}
+assert choices['宠物'].get_active() and choices['小兔'].get_active() and not choices['宠物形象'].get_sensitive()
 choices['小蛙'].set_active(True)
 assert actions[-1] == {'action': 'setting', 'key': 'themeOptions',
                        'value': {'glow': {'tone': 'mint'}, 'pet': {'pet': 'frog'}}}, actions
 """], env=env, check=True, timeout=15)
-    print('PASS GTK menu retries, deletes, copies the selected entries by id and switches themes')
+    print('PASS GTK menu groups pending work, acts on entries by id and switches themes', flush=True)
     proc, win = launch()
     try:
         verify(None, False)
@@ -210,7 +223,7 @@ assert actions[-1] == {'action': 'setting', 'key': 'themeOptions',
         assert d.get_input_focus().focus.id == target.id
         update('idle')
         print('PASS failed-audio click requests the right recording and keeps keyboard focus')
-        drag((145, 320))
+        drag((128, 320))   # capsule edge ends within SNAP of the screen side
         verify('left', True)
         update('idle', type='menu', settings={'autoHide': True})
         assert not json.loads(hud.read_text())['shown']

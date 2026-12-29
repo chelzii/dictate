@@ -26,6 +26,7 @@ window.DictatePets = (() => {
 
   DictateThemes.register({
     id: 'pet',
+    bubbleHint: true,
     mount(root, opts) {
       const pet = DictatePets.get(opts.pet) || DictatePets.first();
       const R = 25, C = 2 * Math.PI * R;
@@ -36,7 +37,7 @@ window.DictatePets = (() => {
               <circle class="prog" cx="27" cy="27" r="${R}" stroke-dasharray="${C}" stroke-dashoffset="${C}"/></svg>
             ${drawing(pet)}
           </div>
-          <div class="pet-text"><div class="pet-line"></div><div class="pet-sub"></div><div class="pet-hint"></div></div>
+          <div class="pet-text"><div class="pet-line"></div></div>
           <div class="pet-meta"><span class="pet-jobs"></span><span class="pet-time"></span><span class="pet-key"></span></div>
         </div>`);
       node.style.setProperty('--c', pet.colors.color);
@@ -45,14 +46,9 @@ window.DictatePets = (() => {
       const prog = $('.pet-ring .prog');
       return {
         update(s) {
-          // Key hints only take room when they ask for action, or while the pointer is on the capsule.
-          const hint = s.phase !== 'idle' && (s.hintImportant || s.hover) ? s.hint : '';
           node.dataset.phase = LOOK[s.phase] || s.phase;
           node.classList.toggle('warn', !!s.warning);
-          node.classList.toggle('has-sub', !!(s.detail || hint));
           $('.pet-line').textContent = VERBS[s.phase] || s.title;
-          $('.pet-sub').textContent = s.detail;
-          $('.pet-hint').innerHTML = hint;
           node.style.setProperty('--lv', (s.phase === 'recording' ? s.level : 0).toFixed(3));
           if (s.phase === 'recording') prog.style.strokeDashoffset = C * (1 - Math.min(1, s.progress));
           else if (s.phase === 'transcribing') prog.style.strokeDashoffset = C * 0.75;

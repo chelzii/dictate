@@ -1,4 +1,5 @@
-// The original dark capsule: status dot / spinner / icon, title, timer, level meter, key hints and a detail line.
+// The original dark capsule: status dot / spinner / icon, title, timer, level meter and key hints.
+// Detail lines appear in the shared note bubble, so the capsule keeps one height.
 DictateThemes.register({
   id: 'classic',
   mount(root) {
@@ -16,7 +17,6 @@ DictateThemes.register({
           <span class="classic-meter">${'<i></i>'.repeat(5)}</span>
           <span class="classic-hint"></span>
         </div>
-        <div class="classic-detail"></div>
       </div>`);
     root.appendChild(node);
     const $ = s => node.querySelector(s);
@@ -25,14 +25,13 @@ DictateThemes.register({
       update(s) {
         node.dataset.phase = s.phase;
         const flags = { solid: s.solid, hover: s.hover, warning: s.warning, 'input-warning': s.inputWarning,
-                        'has-detail': !!s.detail, busy: s.busy, iconic: !s.busy && !!ICONS[s.phase] };
+                        busy: s.busy, iconic: !s.busy && !!ICONS[s.phase] };
         for (const [name, on] of Object.entries(flags)) node.classList.toggle(name, !!on);
         $('.classic-icon').innerHTML = ICONS[s.phase] || '';
         $('.classic-title').textContent = s.title;
         $('.classic-timer').textContent = s.timerShown ? s.timer : '';
         s.levels.slice(-5).forEach((level, i) => { bars[i].style.height = `${3 + Math.floor(11 * Math.min(1, (level / .5) ** .6))}px`; });
         $('.classic-hint').innerHTML = s.hint;
-        $('.classic-detail').textContent = s.detail;
       },
       destroy() { node.remove(); },
     };

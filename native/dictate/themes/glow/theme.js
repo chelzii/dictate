@@ -1,6 +1,7 @@
 // 浮光: dark tinted glass with light inside, one colour for the whole flow.
 DictateThemes.register({
   id: 'glow',
+  bubbleHint: true,
   mount(root, opts) {
     const ICONS = {
       done: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"/></svg>',
@@ -13,7 +14,7 @@ DictateThemes.register({
       <div class="glow-body">
         <div class="glow-light"></div><div class="glow-light b"></div><div class="glow-sweep"></div>
         <span class="glow-orb"></span><span class="glow-icon"></span>
-        <div class="glow-text"><span class="glow-title"></span><span class="glow-sub"></span><span class="glow-hint"></span></div>
+        <div class="glow-text"><span class="glow-title"></span></div>
         <div class="glow-wave">${'<i></i>'.repeat(14)}</div>
         <div class="glow-meta"><div class="glow-jobs"></div><span class="glow-time"></span><span class="glow-key"></span></div>
         <div class="glow-limit"><i></i></div>
@@ -34,13 +35,8 @@ DictateThemes.register({
           node.classList.remove('flash'); void node.offsetWidth;
           if (ICONS[phase]) node.classList.add('flash');
         }
-        // Key hints only take room when they ask for action, or while the pointer is on the capsule.
-        const hint = phase !== 'idle' && (s.hintImportant || s.hover) ? s.hint : '';
         node.classList.toggle('warn', !!s.warning);
-        node.classList.toggle('has-sub', !!(s.detail || hint));
         $('.glow-title').textContent = s.title;
-        $('.glow-sub').textContent = s.detail;
-        $('.glow-hint').innerHTML = hint;
         node.style.setProperty('--lv', (phase === 'recording' ? s.level : 0).toFixed(3));
         if (phase === 'recording') {
           const levels = s.levels.slice(-bars.length);

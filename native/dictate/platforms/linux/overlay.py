@@ -147,7 +147,9 @@ class Capsule:
         self.settings = {}
         self.drag = None
         self.hovered = False
-        self.pos = (0, 0)
+        self.pos = (0, 0)          # window position
+        self.box = (0, 0, 1, 1)    # capsule (or handle) rectangle inside the window, from the page
+        self.spot = None           # undocked capsule position
         self.folded = False
         self.edge = None
         self.anchor = None
@@ -226,117 +228,107 @@ class Capsule:
         self.menu.get_style_context().add_class('dictate-menu')
 
     def build_menu(self):
+        """A snapshot built on right-click: 待办 (only when something waits), copy, recent
+        transcripts, 外观, 设置 and close. Every action is rechecked by id in the daemon."""
         for child in self.menu.get_children():
             self.menu.remove(child)
 
-        def item(label, callback, sensitive=True):
+        def submenu(parent, label, markup=False):
             entry = Gtk.MenuItem(label=label)
-            entry.set_sensitive(sensitive)
-            entry.connect('activate', lambda *_: callback())
-            self.menu.append(entry)
-
-        def check(label, key, default=False):
-            entry = Gtk.CheckMenuItem(label=label)
-            entry.set_active(bool(self.settings.get(key, default)))
-            entry.connect('toggled', lambda e: send({'action': 'setting', 'key': key, 'value': e.get_active()}))
-            self.menu.append(entry)
-
-        def submenu_for(parent, label):
-            entry = Gtk.MenuItem(label=label)
+            if markup:
+                entry.get_child().set_markup(label)
             child = Gtk.Menu()
             child.get_style_context().add_class('dictate-menu')
             entry.set_submenu(child)
             parent.append(entry)
             return child
 
-        if self.tasks:
-            active = submenu_for(self.menu, f'正在处理（{len(self.tasks)}）')
-            for task in self.tasks:
-                action = '保留录音' if task.get('keep') else '取消这段'
-                button = Gtk.MenuItem(label=f"{task['at']}  {task['stage']}    {action}")
-                button.set_sensitive(task['cancellable'])
-                button.connect('activate', lambda _, key=task['id']: send({'action': 'cancel-job', 'sessionId': key}))
-                active.append(button)
-        if self.clips:
-            recordings = submenu_for(self.menu, f'待处理录音（{len(self.clips)}）')
-            for clip in self.clips:
-                minutes, seconds = divmod(clip['seconds'], 60)
-                duration = '不足 1 秒 · 可能误触' if clip.get('short') else f'{minutes}:{seconds:02}'
-                actions = submenu_for(recordings, f"{clip['at']}  {duration}  {clip['reason'][:14]}")
-                for action, label in [('retry-audio', '重试到当前输入框'), ('discard-audio', '删除这段录音')]:
-                    button = Gtk.MenuItem(label=label)
-                    button.connect('activate', lambda _, key=clip['id'], cmd=action: send({'action':cmd, 'audioId':key}))
-                    button.set_sensitive(not clip['busy'] and (action == 'discard-audio' or
-                                         (self.phase not in BUSY and self.phase != 'recording')))
-                    actions.append(button)
-            self.menu.append(Gtk.SeparatorMenuItem())
+        def action(parent, label, run, sensitive=True):
+            entry = Gtk.MenuItem(label=label)
+            entry.set_sensitive(sensitive)
+            entry.connect('activate', lambda *_: send(run) if isinstance(run, dict) else run())
+            parent.append(entry)
+
+        def heading(parent, label):
+            entry = Gtk.MenuItem(label=label)
+            entry.set_sensitive(False)
+            parent.append(entry)
+
+        def check(parent, label, key, default=False):
+            entry = Gtk.CheckMenuItem(label=label)
+            entry.set_active(bool(self.settings.get(key, default)))
+            entry.connect('toggled', lambda e: send({'action': 'setting', 'key': key, 'value': e.get_active()}))
+            parent.append(entry)
+
         waiting = [h for h in self.history if h.get('tag') in ('pending', 'candidate')]
-        if waiting:
-            texts = submenu_for(self.menu, '待插入文字 · 点击复制')
-            for entry in waiting:
-                button = Gtk.MenuItem(label=f"{entry['at']}  {HISTORY_TAGS[entry['tag']]}{entry['text'][:22]}")
-                button.connect('activate', lambda _, i=entry['id']: send({'action': 'copy', 'id': i}))
-                texts.append(button)
         pending = [h for h in waiting if h.get('tag') == 'pending']
-        if pending:
-            resolved = submenu_for(self.menu, '标记文字已处理')
-            for entry in pending:
-                button = Gtk.MenuItem(label=f"{entry['at']}  {entry['text'][:22]}")
-                button.connect('activate', lambda _, i=entry['id']: send({'action':'resolve-text', 'id':i}))
-                resolved.append(button)
+        count = len(self.tasks) + len(self.clips) + len(waiting)
+        if count:
+            todo = submenu(self.menu, f'<span foreground="#ffc469">●</span>  待办（{count}）', markup=True)
+            groups = []
+            if self.tasks:
+                groups.append(('正在处理', [(f"{task['at']}  {task['stage']}", [
+                    ('保留录音，停止等待' if task.get('keep') else '取消这段',
+                     {'action': 'cancel-job', 'sessionId': task['id']}, task['cancellable'])]) for task in self.tasks]))
+            if self.clips:
+                idle = self.phase not in BUSY and self.phase != 'recording'
+                rows = []
+                for clip in self.clips:
+                    minutes, seconds = divmod(clip['seconds'], 60)
+                    duration = '不足 1 秒 · 可能误触' if clip.get('short') else f'{minutes}:{seconds:02}'
+                    rows.append((f"{clip['at']}  {duration}  {clip['reason'][:14]}", [
+                        ('重试到当前输入框', {'action': 'retry-audio', 'audioId': clip['id']}, not clip['busy'] and idle),
+                        ('删除这段录音', {'action': 'discard-audio', 'audioId': clip['id']}, not clip['busy'])]))
+                groups.append(('待重试录音', rows))
+            if waiting:
+                rows = []
+                for entry in waiting:
+                    actions = [('复制', {'action': 'copy', 'id': entry['id']}, True)]
+                    if entry['tag'] == 'pending':
+                        actions.append(('标记已处理', {'action': 'resolve-text', 'id': entry['id']}, True))
+                    # Inside 待插入文字 only the unconfirmed ones need a tag.
+                    tag = HISTORY_TAGS[entry['tag']] if entry['tag'] == 'candidate' else ''
+                    rows.append((f"{entry['at']}  {tag}{entry['text'][:22]}", actions))
+                groups.append(('待插入文字', rows))
+            for index, (title, rows) in enumerate(groups):
+                if index:
+                    todo.append(Gtk.SeparatorMenuItem())
+                heading(todo, title)
+                for label, actions in rows:
+                    row = submenu(todo, label)
+                    for text, run, sensitive in actions:
+                        action(row, text, run, sensitive)
+            self.menu.append(Gtk.SeparatorMenuItem())
         # 复制上次结果 means the last pasted transcript; cancelled ones are only listed below.
         latest = next((h['id'] for h in self.history if not h.get('tag')), None)
-        item('复制上次结果', lambda: send({'action': 'copy', 'id': latest}), latest is not None)
-        recent = Gtk.MenuItem(label='最近转写')
-        submenu = Gtk.Menu()
-        submenu.get_style_context().add_class('dictate-menu')
+        action(self.menu, '复制上次结果', {'action': 'copy', 'id': latest}, latest is not None)
         recent_entries = [entry for entry in self.history if entry.get('tag') != 'pending']
+        recent = submenu(self.menu, '最近转写')
         for entry in recent_entries:
             text = ' '.join(entry['text'].split())
             short = text if len(text) <= 22 else text[:22] + '…'
-            tag = HISTORY_TAGS.get(entry.get('tag'), '')
-            sub = Gtk.MenuItem(label=f"{entry['at']}  {tag}{short}")
-            sub.connect('activate', lambda _, i=entry['id']: send({'action': 'copy', 'id': i}))
-            submenu.append(sub)
-        recent.set_submenu(submenu)
-        recent.set_sensitive(bool(recent_entries))
-        self.menu.append(recent)
-        item('打开专用 ChatGPT 页', lambda: send({'action': 'open-backend'}))
+            action(recent, f"{entry['at']}  {HISTORY_TAGS.get(entry.get('tag'), '')}{short}", {'action': 'copy', 'id': entry['id']})
+        recent.get_attach_widget().set_sensitive(bool(recent_entries))
         self.menu.append(Gtk.SeparatorMenuItem())
-        self.menu.append(self.theme_menu())
-        check('空闲时自动隐藏', 'autoHide')
-        check('提示音', 'sounds')
-        check('按下即录（系统默认麦克风）', 'instantMic', True)
-        flex = Gtk.MenuItem(label='reSpeaker 拾音方式')
-        modes = Gtk.Menu()
-        modes.get_style_context().add_class('dictate-menu')
-        first = None
-        for key, title in [('auto', '自动跟踪 · 增强人声'), ('asr', '自动跟踪 · 语音识别'), ('mix', '系统默认混音')]:
-            entry = Gtk.RadioMenuItem.new_with_label_from_widget(first, title)
-            first = first or entry
-            entry.set_active(self.settings.get('respeakerMode', 'auto') == key)
-            entry.connect('toggled', lambda e, mode=key: e.get_active() and
-                          send({'action': 'setting', 'key': 'respeakerMode', 'value': mode}))
-            modes.append(entry)
-        flex.set_submenu(modes)
-        self.menu.append(flex)
-        check('只复制，不自动粘贴', 'copyOnly')
-        check('停顿 3 秒自动结束', 'autoStopOnPause')
+        self.appearance_menu(submenu(self.menu, '外观'))
+        settings = submenu(self.menu, '设置')
+        check(settings, '按下 F9 立即录音', 'instantMic', True)
+        check(settings, '只复制，不自动粘贴', 'copyOnly')
+        check(settings, '停顿 3 秒自动结束', 'autoStopOnPause')
+        check(settings, '提示音', 'sounds')
+        settings.append(Gtk.SeparatorMenuItem())
+        action(settings, '打开听写专用页（排查用）', {'action': 'open-backend'})
         self.menu.append(Gtk.SeparatorMenuItem())
-        item('关闭听写（清空暂存录音和文字）' if self.clips or pending else '关闭听写', self.close_dictation)
+        action(self.menu, '关闭听写（清空暂存录音和文字）' if self.clips or pending else '关闭听写', self.close_dictation)
         self.menu.show_all()
 
-    def theme_menu(self):
-        """主题 ► every theme, then the current theme's own choices (e.g. colour, pet)."""
+    def appearance_menu(self, menu):
+        """外观: every theme, the current theme's own choices (e.g. colour, pet), auto-hide."""
         themes = discover_themes(THEME_DIRS)
         spec = themes.get(self.settings.get('theme')) or themes[DEFAULT_THEME]
         current = spec['id']
         saved = self.settings.get('themeOptions') or {}
         chosen = theme_options(spec, saved.get(current) or {})
-        entry = Gtk.MenuItem(label=f"主题 · {spec['name']}")
-        menu = Gtk.Menu()
-        menu.get_style_context().add_class('dictate-menu')
-        entry.set_submenu(menu)
 
         def radio(group, label, active, message):
             item = Gtk.RadioMenuItem.new_with_label_from_widget(group, label)
@@ -345,20 +337,28 @@ class Capsule:
             menu.append(item)
             return group or item
 
+        def heading(label):
+            item = Gtk.MenuItem(label=label)
+            item.set_sensitive(False)
+            menu.append(item)
+
+        heading('主题')
         group = None
         for theme_id, theme in themes.items():
             group = radio(group, theme['name'], theme_id == current, {'action': 'setting', 'key': 'theme', 'value': theme_id})
         for option in spec.get('options', []):
             menu.append(Gtk.SeparatorMenuItem())
-            title = Gtk.MenuItem(label=option['label'])
-            title.set_sensitive(False)
-            menu.append(title)
+            heading(option['label'])
             group = None
             for key, label in option['choices']:
                 value = {**saved, current: {**chosen, option['key']: key}}
                 group = radio(group, label, chosen[option['key']] == key,
                               {'action': 'setting', 'key': 'themeOptions', 'value': value})
-        return entry
+        menu.append(Gtk.SeparatorMenuItem())
+        hide = Gtk.CheckMenuItem(label='空闲时自动隐藏')
+        hide.set_active(bool(self.settings.get('autoHide')))
+        hide.connect('toggled', lambda e: send({'action': 'setting', 'key': 'autoHide', 'value': e.get_active()}))
+        menu.append(hide)
 
     def close_dictation(self):
         send({'action': 'sleep'})
@@ -376,29 +376,35 @@ class Capsule:
             self.pos = pos
             self.window.move(*pos)
 
-    def place(self, width, height):
+    def capsule(self):
+        """Top-left of the capsule on screen: the window position plus where the page put it."""
+        bx, by, _, _ = self.box
+        return self.pos[0] + bx, self.pos[1] + by
+
+    def place(self):
+        # Docking and the saved spot refer to the capsule (or handle). The window around it may
+        # also hold the note bubble, so it is moved to keep the capsule where it belongs.
+        bx, by, bw, bh = self.box
         if self.edge:
-            area = self.workarea(*self.anchor)
-            self.move_to(bounded(area, *self.anchor, width, height, self.edge))
-        elif self.positioned or self.saved_position:
-            x, y = self.pos if self.positioned else self.saved_position
-            self.move_to(bounded(self.workarea(x, y), x, y, width, height))
+            x, y = bounded(self.workarea(*self.anchor), *self.anchor, bw, bh, self.edge)
         else:
-            area = self.window.get_display().get_primary_monitor().get_workarea()
-            x, y = area.x + (area.width - width) // 2, area.y + area.height - height - 60
-            self.move_to(bounded(area, x, y, width, height))
+            if self.spot is None:
+                area = self.window.get_display().get_primary_monitor().get_workarea()
+                self.spot = self.saved_position or (area.x + (area.width - bw) // 2, area.y + area.height - bh - 60)
+            x, y = bounded(self.workarea(*self.spot), *self.spot, bw, bh)
+        self.move_to((x - bx, y - by))
         self.positioned = True
 
     def on_size(self, window, allocation):
         if not self.drag:
             previous = self.pos
-            self.place(allocation.width, allocation.height)
+            self.place()
             if self.pos != previous:
                 self.snapshot()
 
     def keep_on_screen(self):
         if not self.drag:
-            self.place(*self.window.get_size())
+            self.place()
             self.snapshot()
         return False
 
@@ -412,8 +418,8 @@ class Capsule:
 
     def drop(self, pointer):
         area = self.workarea(*pointer)
-        width, height = self.window.get_size()
-        x, y = self.pos
+        x, y = self.capsule()
+        _, _, width, height = self.box
         self.edge = edge_at(area, x, y, width, height, pointer)
         self.view['edge'] = self.edge
         self.render()
@@ -423,7 +429,8 @@ class Capsule:
             saved = dict(x=self.anchor[0], y=self.anchor[1], edge=self.edge)
         else:
             self.anchor = None
-            saved = dict(zip('xy', self.pos))
+            self.spot = (x, y)
+            saved = dict(x=x, y=y)
         POSITION_FILE.write_text(json.dumps(saved))
         if self.phase == 'idle':
             self.update({'phase': 'idle'})
@@ -441,15 +448,16 @@ class Capsule:
             return True
         if event.button != 1:
             return False
-        self.drag = (event.x_root, event.y_root, *self.pos)
+        self.drag = (event.x_root, event.y_root, *self.capsule())
         self.set_cursor('grabbing')
         return True
 
     def drag_to(self, event):
         px, py, x, y = self.drag
+        bx, by, bw, bh = self.box
         area = self.workarea(event.x_root, event.y_root)
-        self.move_to(bounded(area, x + event.x_root - px, y + event.y_root - py,
-                             *self.window.get_size()))
+        x, y = bounded(area, x + event.x_root - px, y + event.y_root - py, bw, bh)
+        self.move_to((x - bx, y - by))
 
     def on_motion(self, widget, event):
         if self.drag and event.state & Gdk.ModifierType.BUTTON1_MASK:
@@ -506,6 +514,7 @@ class Capsule:
         elif kind == 'size':
             width, height = int(message['width']), int(message['height'])
             if width and height:
+                self.box = tuple(int(v) for v in message['box'])
                 self.frame.set_size(width, height)
                 self.window.resize(1, 1)
                 if not self.sized:
@@ -552,7 +561,7 @@ class Capsule:
         view = self.view
         data = {'phase': self.phase, 'text': view['title'], 'detail': view['detail'],
                 'hint': plain(view['hint']), 'acceptFocus': self.window.get_accept_focus(),
-                'shown': self.window.get_visible(), 'position': {'x': x, 'y': y}, 'draggable': True,
+                'shown': self.window.get_visible(), 'position': {'x': x, 'y': y}, 'box': list(self.box), 'draggable': True,
                 'edge': self.edge, 'folded': self.folded, 'pendingTextCount': self.pending_count, 'pendingAudioCount': len(self.clips),
                 'timer': view['timer'], 'warning': view['warning'], 'theme': self.theme and self.theme[0],
                 'meter': [round(level, 2) for level in self.levels[-5:]], 'history': len(self.history), 'background': self.background}
@@ -593,7 +602,6 @@ class Capsule:
                 text = ' · '.join(notes + ['右键查看'])
         if text != self.view['detail']:
             self.view['detail'] = text
-            self.event_box.set_tooltip_text(text or None)
             self.render()
         self.snapshot()
 

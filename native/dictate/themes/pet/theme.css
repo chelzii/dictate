@@ -42,10 +42,6 @@
 .pet-text { display: flex; flex-direction: column; line-height: 1.3; white-space: nowrap; }
 .pet-line { font-size: 13.5px; font-weight: 500; letter-spacing: .3px; color: #f4f5f9; }
 .pet[data-phase=idle] .pet-line, .pet[data-phase=cancelled] .pet-line { color: rgba(242,243,247,.6); }
-.pet-sub, .pet-hint { font-size: 11px; line-height: 1.35; color: var(--c); display: none; white-space: normal; }
-.pet-sub:not(:empty), .pet-hint:not(:empty) { display: block; }
-.pet-hint { color: rgba(242,243,247,.55); }
-.pet-hint b { color: #f4f5f9; font-weight: 600; }
 .pet-text { min-width: 0; flex: 1; }
 .pet-meta { margin-left: auto; padding-left: 12px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
 .pet-time { font: 500 12.5px "JetBrains Mono", "Ubuntu Mono", monospace; color: var(--c); }
@@ -84,3 +80,6 @@ body[data-edge=top] .pet { padding-top: 3px; } body[data-edge=bottom] .pet { pad
 .pet-tab[data-edge=left] .pet-tab-dot { right: 7px; }
 .pet-tab.pending .pet-tab-dot { display: block; background: #ffc469; box-shadow: 0 0 6px #ffc469; }
 .pet-tab.full .pet-tab-dot { display: block; background: #ff827c; box-shadow: 0 0 6px #ff827c; }
+
+/* Note bubble: black like the capsule. */
+body[data-theme=pet] .bubble-card { background: #050506; border-color: rgba(255,255,255,.08); border-radius: 14px; color: #eceef4; }

@@ -1,0 +1,5 @@
+{
+  "name": "经典",
+  "scripts": ["theme.js"],
+  "styles": ["theme.css"]
+}

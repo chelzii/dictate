@@ -28,6 +28,7 @@ flowchart LR
 | `native/dictate/platforms/linux/` | X11 事件循环、热键、剪贴板、PipeWire、GTK、AT-SPI、Unix socket、安装与环境检查 |
 | `native/dictate/devices/`、`platforms/linux/apps/` | 设备处理与桌面应用的额外校验，分别包含 reSpeaker 和微信 |
 | `native/dictate/ipc/protocol.py` | Native Messaging 消息分帧与 JSON 行解析 |
+| `native/dictate/theming.py`、`themes/`、`web/` | 悬浮窗主题：发现与选项、内置主题（经典、浮光、宠物）和加载主题的页面，均与平台无关。Linux 的 `overlay.py` 用 GTK 管窗口、拖动、停靠和菜单，状态文字在那里算好，交给透明 WebKit 视图里的主题绘制 |
 | `extension/background/` | `index.js` 接收命令，`queue.js` 调度，`session.js` 协调单路会话，`backend.js` 管理专用页，`recording.js` 接入麦克风，`transcription.js` 确认转写，`targets.js` 绑定和验证目标，`connection.js` 与 `timing.js` 管理网络检查和时限 |
 | `extension/content/`、`extension/popup/` | ChatGPT 页面适配、目标页操作与扩展面板 |
 | `tests/unit/`、`tests/integration/`、`tests/manual/` | 核心和平台单测、隔离集成、需人工协作的验收 |

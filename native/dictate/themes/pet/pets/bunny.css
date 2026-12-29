@@ -1,0 +1,80 @@
+.pet-bunny .b-all { animation: pet-breathe 3.2s ease-in-out infinite; }
+.pet-bunny .b-sq { transform-origin: 50% 100%; transition: transform .1s linear; }
+.pet-bunny .b-ear { transform-origin: 50% 100%; transition: transform .3s cubic-bezier(.3,1.5,.5,1); }
+.pet-bunny .b-ear-l { transform: rotate(-9deg); }
+.pet-bunny .b-ear-r { transform: rotate(9deg); }
+.pet-bunny .b-blink { transform-origin: 50% 50%; animation: pet-blink 4s infinite; }
+.pet-bunny .b-look { transition: transform .3s; }
+.pet-bunny .b-cheeks { transform-origin: 50% 50%; }
+
+/* idle: lop ears, asleep */
+.pet-bunny[data-phase=idle] .b-all { animation-duration: 4.6s; }
+.pet-bunny[data-phase=idle] .b-ear-l { transform: rotate(-58deg) scaleY(.88); }
+.pet-bunny[data-phase=idle] .b-ear-r { transform: rotate(58deg) scaleY(.88); }
+.pet-bunny[data-phase=idle] :is(.b-sleep, .z) { display: inline; }
+.pet-bunny[data-phase=idle] .z { animation: pet-float-z 2.8s ease-in-out infinite; }
+
+/* starting: ears spring up one after the other */
+.pet-bunny[data-phase=starting] :is(.b-open, .b-mouth) { display: inline; }
+.pet-bunny[data-phase=starting] .b-ear-l { animation: b-ear-up-l .6s cubic-bezier(.3,1.4,.5,1) both; }
+.pet-bunny[data-phase=starting] .b-ear-r { animation: b-ear-up-r .6s .12s cubic-bezier(.3,1.4,.5,1) both; }
+.pet-bunny[data-phase=starting] .b-blink { animation: b-wake .5s ease-out; }
+@keyframes b-ear-up-l { from { transform: rotate(-58deg) scaleY(.88); } 60% { transform: rotate(6deg); } 80% { transform: rotate(-15deg); } to { transform: rotate(-9deg); } }
+@keyframes b-ear-up-r { from { transform: rotate(58deg) scaleY(.88); } 60% { transform: rotate(-6deg); } 80% { transform: rotate(15deg); } to { transform: rotate(9deg); } }
+@keyframes b-wake { from { transform: scaleY(.1); } }
+
+/* recording: right ear turns toward the voice, body bounces with it */
+.pet-bunny[data-phase=recording] :is(.b-open, .b-mouth, .b-waves) { display: inline; }
+.pet-bunny[data-phase=recording] .b-sq { transform: scale(calc(1 - var(--lv) * .05), calc(1 + var(--lv) * .11)); }
+.pet-bunny[data-phase=recording] .b-ear { transition: transform .1s linear; }
+.pet-bunny[data-phase=recording] .b-ear-l { transform: rotate(calc(-9deg - var(--lv) * 10deg)); }
+.pet-bunny[data-phase=recording] .b-ear-r { transform: rotate(calc(12deg + var(--lv) * 28deg)); }
+.pet-bunny[data-phase=recording] .b-look { transform: translateX(1.2px); }
+.pet-bunny .b-waves { stroke: var(--c); opacity: calc(.15 + var(--lv) * 1.1); transition: opacity .1s linear; }
+
+/* transcribing: nibbles a carrot down, bite by bite */
+.pet-bunny[data-phase=transcribing] :is(.b-open, .b-chew, .b-carrot, .b-crumbs) { display: inline; }
+.pet-bunny[data-phase=transcribing] .b-look { transform: translate(1.4px, 1.6px); }
+.pet-bunny[data-phase=transcribing] .b-chew { transform-origin: 50% 50%; animation: b-chomp .55s ease-in-out infinite; }
+.pet-bunny[data-phase=transcribing] .b-cheeks { animation: b-puff .55s ease-in-out infinite; }
+.pet-bunny[data-phase=transcribing] .b-carrot-eat { transform-origin: 100% 50%; animation: b-eat 3.3s steps(6) infinite; }
+.pet-bunny[data-phase=transcribing] .b-carrot-jit { animation: b-bite .55s ease-in-out infinite; }
+.pet-bunny[data-phase=transcribing] .b-crumbs { animation: b-crumbs .55s ease-in infinite; }
+.pet-bunny[data-phase=transcribing] .b-ear-l { animation: b-bob-l 1.1s ease-in-out infinite; }
+.pet-bunny[data-phase=transcribing] .b-ear-r { animation: b-bob-r 1.1s ease-in-out infinite; }
+@keyframes b-chomp { 50% { transform: scaleY(.25); } }
+@keyframes b-puff { 50% { transform: scale(1.18); } }
+@keyframes b-eat { from { transform: none; } to { transform: translateX(-21px) scaleX(.42); } }
+@keyframes b-bite { 50% { transform: translateX(-1.5px); } }
+@keyframes b-crumbs { from { transform: translateY(-2px); opacity: 1; } to { transform: translateY(7px); opacity: 0; } }
+@keyframes b-bob-l { 50% { transform: rotate(-16deg); } 0%, 100% { transform: rotate(-6deg); } }
+@keyframes b-bob-r { 50% { transform: rotate(6deg); } 0%, 100% { transform: rotate(16deg); } }
+
+/* done / copied: happy hop with flapping ears */
+.pet-bunny:is([data-phase=done], [data-phase=copied]) :is(.b-happy, .b-smile) { display: inline; }
+.pet-bunny[data-phase=done] .b-spark { display: inline; }
+.pet-bunny[data-phase=done] .b-spark path { transform-origin: center; animation: pet-pop-in .6s ease-out both; }
+.pet-bunny[data-phase=done] .b-spark .s2 { animation-delay: .15s; }
+.pet-bunny:is([data-phase=done], [data-phase=copied]) .b-all { animation: b-hop .75s cubic-bezier(.3,1.6,.5,1); }
+.pet-bunny:is([data-phase=done], [data-phase=copied]) .b-ear-l { animation: b-flap-l .25s ease-in-out 3; }
+.pet-bunny:is([data-phase=done], [data-phase=copied]) .b-ear-r { animation: b-flap-r .25s ease-in-out 3; }
+@keyframes b-hop { 0% { transform: scale(1.12, .84); } 40% { transform: translateY(-9px) scale(.92, 1.1); } 75% { transform: scale(1.06, .94); } 100% { transform: none; } }
+@keyframes b-flap-l { 50% { transform: rotate(-34deg); } }
+@keyframes b-flap-r { 50% { transform: rotate(34deg); } }
+
+/* cancelled: ears fold down behind, a little sigh */
+.pet-bunny[data-phase=cancelled] :is(.b-flat, .b-sigh) { display: inline; }
+.pet-bunny[data-phase=cancelled] .b-all { animation: none; transform: translateY(3px) scale(1.04, .93); transition: transform .4s; }
+.pet-bunny[data-phase=cancelled] .b-ear-l { transform: rotate(-148deg); }
+.pet-bunny[data-phase=cancelled] .b-ear-r { transform: rotate(148deg); }
+.pet-bunny[data-phase=cancelled] .b-sigh { animation: b-sigh 1.6s ease-out both; }
+@keyframes b-sigh { from { transform: translateX(6px) scale(.4); opacity: 0; } 30% { opacity: 1; } to { transform: translateX(-6px) scale(1); opacity: 0; } }
+
+/* error: ears cross into an X, worried, sweating */
+.pet-bunny[data-phase=error] :is(.b-open, .b-brow, .b-wobble, .b-sweat) { display: inline; }
+.pet-bunny[data-phase=error] .b-ear-l { transform: rotate(26deg); }
+.pet-bunny[data-phase=error] .b-ear-r { transform: rotate(-26deg); }
+.pet-bunny[data-phase=error] .b-blink { animation: none; transform: scale(.82); }
+.pet-bunny[data-phase=error] .b-all { animation: pet-shake .45s 2; }
+.pet-bunny[data-phase=error] .b-sweat { animation: pet-sweat 1.6s ease-in infinite; }
+.pet-bunny.warn .b-sweat { display: inline; animation: pet-sweat 1.6s ease-in infinite; }

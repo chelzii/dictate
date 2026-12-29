@@ -1,0 +1,75 @@
+.pet-frog .r-all { animation: pet-breathe 3.2s ease-in-out infinite; }
+.pet-frog .r-sq { transform-origin: 50% 100%; transition: transform .1s linear; }
+.pet-frog .r-bump { transform-origin: 50% 100%; }
+.pet-frog .r-blink { transform-origin: 50% 50%; animation: pet-blink 4.2s infinite; }
+.pet-frog .r-cheeks { transform-origin: 50% 50%; }
+
+/* idle: asleep on the lily pad, blowing a nose bubble */
+.pet-frog[data-phase=idle] :is(.r-sleep, .r-mouth, .r-bubble) { display: inline; }
+.pet-frog[data-phase=idle] .r-all { animation-duration: 3s; }
+.pet-frog[data-phase=idle] .r-bubble { transform-origin: 0% 50%; animation: r-snore 3s ease-in-out infinite; }
+@keyframes r-snore { 0%, 100% { transform: scale(.25); } 50% { transform: scale(1.05); } }
+
+/* starting: the bubble pops and the eyes pop open */
+.pet-frog[data-phase=starting] :is(.r-open, .r-mouth, .r-popfx) { display: inline; }
+.pet-frog[data-phase=starting] .r-popfx { transform-origin: 50% 50%; animation: r-pop .45s ease-out both; }
+.pet-frog[data-phase=starting] .r-blink { animation: r-eyes-pop .5s cubic-bezier(.3,1.6,.5,1) both; }
+.pet-frog[data-phase=starting] .r-bump { animation: r-bump-pop .5s cubic-bezier(.3,1.6,.5,1); }
+@keyframes r-pop { from { transform: scale(.4); opacity: 1; } to { transform: scale(1.3); opacity: 0; } }
+@keyframes r-eyes-pop { from { transform: scale(0); } }
+@keyframes r-bump-pop { 40% { transform: scaleY(1.25); } }
+
+/* recording: throat sac inflates with the voice */
+.pet-frog[data-phase=recording] :is(.r-open, .r-mouth, .r-sac) { display: inline; }
+.pet-frog[data-phase=recording] .r-sac { transform-origin: 50% 0%; transform: scale(calc(.15 + var(--lv) * 1)); transition: transform .08s linear; }
+.pet-frog[data-phase=recording] .r-sq { transform: scale(calc(1 + var(--lv) * .03), calc(1 + var(--lv) * .06)); }
+
+/* transcribing: tracks a fly, flicks the tongue, chews */
+.pet-frog[data-phase=transcribing] :is(.r-open, .r-mouth, .r-fly, .r-tongue) { display: inline; }
+.pet-frog[data-phase=transcribing] .r-fly-path { animation: r-fly 2.8s linear infinite; }
+.pet-frog[data-phase=transcribing] .r-fly .w { transform-origin: 50% 100%; animation: r-wing .08s linear infinite alternate; }
+.pet-frog[data-phase=transcribing] .r-tongue { animation: r-tongue 2.8s linear infinite; }
+.pet-frog[data-phase=transcribing] .r-look { animation: r-track 2.8s ease-in-out infinite; }
+.pet-frog[data-phase=transcribing] .r-cheeks { animation: r-chew 2.8s linear infinite; }
+@keyframes r-fly {
+  0% { transform: translate(86px, 18px); opacity: 0; } 6% { opacity: 1; }
+  18% { transform: translate(93px, 32px); } 32% { transform: translate(78px, 24px); }
+  46% { transform: translate(89px, 12px); } 60% { transform: translate(95px, 30px); }
+  72%, 75% { transform: translate(84px, 40px); opacity: 1; } 76%, 100% { transform: translate(84px, 40px); opacity: 0; }
+}
+@keyframes r-wing { to { transform: scaleY(.3); } }
+@keyframes r-tongue { 0%, 70% { stroke-dashoffset: 43; } 74% { stroke-dashoffset: 0; } 79%, 100% { stroke-dashoffset: 43; } }
+@keyframes r-track {
+  0%, 18% { transform: translate(1.6px, -1.4px); } 32% { transform: translate(1px, -1px); }
+  46% { transform: translate(1.4px, -2px); } 60%, 74% { transform: translate(1.8px, -.6px); } 85%, 100% { transform: none; }
+}
+@keyframes r-chew { 0%, 78% { transform: none; } 83%, 93% { transform: scale(1.3); } 88%, 98% { transform: scale(1.05); } 100% { transform: none; } }
+
+/* done / copied: big leap, ripple on landing */
+.pet-frog:is([data-phase=done], [data-phase=copied]) :is(.r-happy, .r-grin, .r-legs, .r-ripple) { display: inline; }
+.pet-frog:is([data-phase=done], [data-phase=copied]) .r-all { animation: r-leap .8s cubic-bezier(.3,1.3,.5,1); }
+.pet-frog:is([data-phase=done], [data-phase=copied]) .r-legs { transform-origin: 50% 0%; animation: r-legs .8s ease-out both; }
+.pet-frog:is([data-phase=done], [data-phase=copied]) .r-ripple { transform-origin: 50% 50%; animation: r-ripple .7s .5s ease-out both; }
+@keyframes r-leap { 0% { transform: scale(1.1, .86); } 35% { transform: translateY(-17px) scale(.92, 1.1); } 70% { transform: scale(1.08, .93); } 100% { transform: none; } }
+@keyframes r-legs { 0% { opacity: 0; transform: scaleY(.3); } 25%, 55% { opacity: 1; transform: scaleY(1); } 70%, 100% { opacity: 0; transform: scaleY(.3); } }
+@keyframes r-ripple { from { transform: scale(.9); opacity: 1; } to { transform: scale(1.35); opacity: 0; } }
+
+/* cancelled: sinks into the pond, bubbles rise */
+.pet-frog[data-phase=cancelled] :is(.r-flat, .r-frown, .r-water, .r-sink) { display: inline; }
+.pet-frog[data-phase=cancelled] .r-all { animation: r-sink .7s ease-in both; }
+.pet-frog[data-phase=cancelled] .r-sink circle { animation: r-bubble-up 1.6s ease-out infinite; }
+.pet-frog[data-phase=cancelled] .r-sink circle:nth-child(2) { animation-delay: .5s; }
+.pet-frog[data-phase=cancelled] .r-sink circle:nth-child(3) { animation-delay: 1s; }
+@keyframes r-sink { to { transform: translateY(14px); } }
+@keyframes r-bubble-up { from { transform: translateY(6px); opacity: 0; } 30% { opacity: 1; } to { transform: translateY(-14px); opacity: 0; } }
+
+/* error: dizzy spiral eyes with stars circling */
+.pet-frog[data-phase=error] :is(.r-spiral, .r-frown, .r-stars, .r-sweat) { display: inline; }
+.pet-frog[data-phase=error] .r-spiral .sp { transform-origin: 50% 50%; animation: r-spin 1s linear infinite; }
+.pet-frog[data-phase=error] .r-stars { transform-origin: 50% 50%; animation: r-orbit 2.4s linear infinite; }
+.pet-frog[data-phase=error] .r-all { animation: r-wobble 1.2s ease-in-out infinite; transform-origin: 50% 100%; }
+.pet-frog[data-phase=error] .r-sweat, .pet-frog.warn .r-sweat { animation: pet-sweat 1.6s ease-in infinite; }
+.pet-frog.warn .r-sweat { display: inline; }
+@keyframes r-spin { to { transform: rotate(360deg); } }
+@keyframes r-orbit { to { transform: rotate(360deg); } }
+@keyframes r-wobble { 25% { transform: rotate(-5deg); } 75% { transform: rotate(5deg); } }

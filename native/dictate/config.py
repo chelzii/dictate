@@ -4,7 +4,7 @@ import os
 HOST_NAME = 'com.chelizi.chatgpt_dictation'
 APP = 'chatgpt-dictation'
 DEFAULT_SETTINGS = {'autoHide': False, 'sounds': False, 'autoStopOnPause': False, 'sleeping': False,
-                    'instantMic': True, 'copyOnly': False, 'respeakerMode': 'auto'}
+                    'instantMic': True, 'copyOnly': False, 'respeakerMode': 'auto', 'theme': 'classic', 'themeOptions': {}}
 ACTIVE_PHASES = {'starting', 'recording', 'transcribing', 'cancelling'}
 MAX_TEXT = 512 * 1024
 VOICE_LEVEL = 0.05        # peak level (0..1) that starts the optional pause timer
@@ -22,5 +22,10 @@ DEBUG = bool(os.environ.get('DICTATION_DEBUG'))
 def setting_value(key, value):
     if key == 'respeakerMode':
         return value if value in ('auto', 'asr', 'mix') else None
+    if key == 'theme':
+        # The panel resolves theme ids; an unknown one falls back to the default theme.
+        return value if isinstance(value, str) else None
+    if key == 'themeOptions':
+        return value if isinstance(value, dict) and all(isinstance(v, dict) for v in value.values()) else None
     if key in DEFAULT_SETTINGS and key != 'sleeping':
         return bool(value)

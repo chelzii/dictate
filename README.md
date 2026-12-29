@@ -23,7 +23,7 @@ Ubuntu X11 上的全局语音输入工具。复用已登录的 ChatGPT 网页听
 ```bash
 git clone https://github.com/chelzii/dictate.git
 cd dictate
-sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin
+sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin
 ```
 
 1. 在项目根目录运行 `python3 scripts/dictate.py doctor`，处理必需的依赖后运行 `python3 scripts/dictate.py install`。安装器会打印独立的扩展目录和 ID。

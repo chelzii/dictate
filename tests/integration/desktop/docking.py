@@ -100,27 +100,27 @@ panel = overlay.Capsule()
 clips = [dict(id=k, at='10:00', seconds=32, reason='网络中断', busy=False) for k in ('second','first')]
 panel.on_message(dict(type='menu', clips=clips, history=[dict(id=42, at='10:00', text='样例', tag='candidate')]))
 assert not panel.menu.get_children()
-assert '2 段录音待重试' in panel.detail.get_text()
+assert '2 段录音待重试' in panel.view['detail']
 panel.build_menu()
 items = panel.menu.get_children()
 panel.on_message(dict(type='menu', clips=[clips[0]], history=[]))
-assert '1 段录音待重试' in panel.detail.get_text()
+assert '1 段录音待重试' in panel.view['detail']
 assert items == panel.menu.get_children()
 panel.on_message(dict(type='menu', full=True))
 panel.on_message(dict(phase='transcribing',canStart=True))
-assert 'F9' not in panel.hint.get_text() and '队列已满' in panel.detail.get_text()
+assert 'F9' not in overlay.plain(panel.view['hint']) and '队列已满' in panel.view['detail']
 panel.on_message(dict(phase='transcribing',canStart=True,blocked=True))
-assert '未录音' in panel.detail.get_text()
+assert '未录音' in panel.view['detail']
 panel.on_message(dict(type='menu', full=False))
-assert 'F9' in panel.hint.get_text() and '队列已满' not in panel.detail.get_text()
+assert 'F9' in overlay.plain(panel.view['hint']) and '队列已满' not in panel.view['detail']
 panel.on_message(dict(type='menu', tasks=[dict(id='b',stage='等待网络',keep=True)]))
-assert '保留录音' in panel.hint.get_text()
+assert '保留录音' in overlay.plain(panel.view['hint'])
 panel.on_message(dict(type='menu', tasks=[]))
-assert '取消' in panel.hint.get_text()
+assert '取消' in overlay.plain(panel.view['hint'])
 panel.on_message(dict(phase='error',retryAudio=True,fix='review-draft'))
-assert panel.fix == 'open-backend' and '查看听写页' in panel.hint.get_text()
+assert panel.fix == 'open-backend' and '查看听写页' in overlay.plain(panel.view['hint'])
 panel.on_message(dict(phase='error',retryAudio=True,fix='focus-target'))
-assert panel.fix is None and '切回目标框' in panel.hint.get_text()
+assert panel.fix is None and '切回目标框' in overlay.plain(panel.view['hint'])
 rows = items[0].get_submenu().get_children()
 rows[1].get_submenu().get_children()[0].activate()
 rows[0].get_submenu().get_children()[1].activate()
@@ -132,7 +132,7 @@ panel.on_message(dict(phase='idle'))
 panel.on_message(dict(type='menu', clips=[dict(clips[0],short=True)], pendingTextCount=1,
                       history=[dict(id=53, at='12-28 10:00', text='待恢复', tag='pending')]))
 assert panel.grip.get_style_context().has_class('pending')
-assert '1 段文字待插入' in panel.detail.get_text() and '1 段录音待重试' in panel.detail.get_text()
+assert '1 段文字待插入' in panel.view['detail'] and '1 段录音待重试' in panel.view['detail']
 panel.build_menu()
 choices = {row.get_label():row.get_submenu() for row in panel.menu.get_children() if row.get_submenu()}
 assert '可能误触' in choices['待处理录音（1）'].get_children()[0].get_label()
@@ -143,8 +143,25 @@ assert panel.grip.get_style_context().has_class('full')
 panel.on_message(dict(type='menu'))
 assert not panel.grip.get_style_context().has_class('pending')
 assert not panel.grip.get_style_context().has_class('full')
+del actions[:]
+panel.build_menu()
+themes = next(row for row in panel.menu.get_children() if row.get_label().startswith('主题'))
+assert themes.get_label() == '主题 · 经典', themes.get_label()
+choices = {row.get_label(): row for row in themes.get_submenu().get_children()}
+assert {'经典', '浮光', '宠物'} <= set(choices) and choices['经典'].get_active()
+choices['浮光'].set_active(True)
+assert actions[-1] == {'action': 'setting', 'key': 'theme', 'value': 'glow'}, actions
+panel.on_message(dict(type='menu', settings={'theme': 'pet', 'themeOptions': {'glow': {'tone': 'mint'}}}))
+panel.build_menu()
+themes = next(row for row in panel.menu.get_children() if row.get_label().startswith('主题'))
+assert themes.get_label() == '主题 · 宠物'
+choices = {row.get_label(): row for row in themes.get_submenu().get_children()}
+assert choices['小兔'].get_active() and not choices['宠物形象'].get_sensitive()
+choices['小蛙'].set_active(True)
+assert actions[-1] == {'action': 'setting', 'key': 'themeOptions',
+                       'value': {'glow': {'tone': 'mint'}, 'pet': {'pet': 'frog'}}}, actions
 """], env=env, check=True, timeout=15)
-    print('PASS GTK menu retries, deletes and copies the selected entries by id')
+    print('PASS GTK menu retries, deletes, copies the selected entries by id and switches themes')
     proc, win = launch()
     try:
         verify(None, False)

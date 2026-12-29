@@ -2,17 +2,27 @@
 
 ## 环境
 
-目标是 Ubuntu X11、Google Chrome、Python 3.10+ 和已登录可用的 ChatGPT 网页。用 `echo "$XDG_SESSION_TYPE"` 确认 X11；Wayland 暂不支持。请在自己的桌面终端操作，不使用 sudo 运行安装器。
+在 Ubuntu 桌面终端运行 `echo "$XDG_SESSION_TYPE"`，预期输出为 `x11`。Wayland 暂不支持。准备 Python 3.10+、Google Chrome 118+ 和已登录且可以手动听写的 ChatGPT 网页。以下系统依赖使用 apt 安装，听写安装器请用当前桌面用户运行。
 
 ```bash
 sudo apt install python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 gir1.2-atspi-2.0 at-spi2-core xclip libpulse0 pipewire-bin fonts-noto-cjk
 ```
 
-提示音可选安装 `libcanberra-gtk3-bin`。安装器准备自己的虚拟环境，需要 pip 可以安装 python-xlib；pulsectl 是音量和停顿检测的可选依赖。
+0.5.0 起所有浮窗主题都需要 WebKitGTK 4.1，包括经典主题。从更早的版本升级时也请先安装 `gir1.2-webkit2-4.1`。提示音可选安装 `libcanberra-gtk3-bin`。
+
+安装器会创建独立的 Python 虚拟环境，并通过 pip 安装 `python-xlib` 和 `pulsectl`。按下即录需要 `pulsectl`、PipeWire 和 `stdbuf`。如果本机无法采集，网页直接录音时请等录音提示再讲话。
 
 ## 从源码或发布包安装
 
-在仓库或解压包根目录检查环境。先处理所有 FAIL 项，OPTIONAL 项只影响相应功能。
+从 [GitHub Releases](https://github.com/chelzii/dictate/releases/latest) 下载同一版本的 ZIP 和 `.zip.sha256`。将两份文件放在同一个新目录，进入该目录后校验并解压。以下命令以 0.5.1 为例。
+
+```bash
+sha256sum -c dictate-0.5.1.zip.sha256
+unzip dictate-0.5.1.zip
+cd dictate
+```
+
+也可以运行 `git clone https://github.com/chelzii/dictate.git`，再进入 `dictate` 目录。以下操作从含 `scripts/` 的根目录执行。先处理所有 `FAIL` 项，`OPTIONAL` 项只影响相应功能。
 
 ```bash
 python3 scripts/dictate.py doctor
@@ -21,7 +31,8 @@ python3 scripts/dictate.py install
 
 1. 打开 `chrome://extensions`，启用开发者模式，点击“加载已解压的扩展程序”。按 Ctrl+L，粘贴安装器打印的扩展目录，选中该文件夹。
 2. 运行 `dictate status`，确认 `running` 和 `connected` 都是 `true`。如果命令未加入 PATH，用安装器打印的命令完整路径代替 `dictate`。
-3. 确认 Chrome 已登录 ChatGPT，手动听写一次授予麦克风权限。点击目标输入框，用 F9 开始和结束听写。
+3. 在 ChatGPT 网页手动听写一次，授予麦克风权限并清空测试草稿。在目标输入框按 F9 讲话，再按 F9 停录。
+4. 在其他网站需要后台回填时，打开目标页面，点击 Chrome 工具栏的「dictate」→「为此网站开启后台回填」→「允许」。撤销也在同一面板操作。
 
 安装后可以移动或删除源码和解压目录。Chrome 使用安装目录下的独立文件，切换源码分支不会改变运行版本。
 
@@ -38,7 +49,7 @@ python3 scripts/dictate.py install
 | `CHROME_CONFIG_HOME` | Chrome 通信配置的根目录，默认跟随 `XDG_CONFIG_HOME` |
 | `XDG_CACHE_HOME` | 运行状态、日志和浮窗位置的根目录，默认 `~/.cache` |
 | `XDG_RUNTIME_DIR` | 由当前登录会话提供，默认用于本机通信 socket |
-| `DICTATION_GTK_PYTHON` | 能导入 GTK 和 AT-SPI 的 Python，默认从系统命令目录查找 |
+| `DICTATION_GTK_PYTHON` | 能导入 GTK 3、WebKit2 4.1 和 AT-SPI 的 Python，默认从系统命令目录查找 |
 
 路径请使用绝对路径。安装目录应为空或属于现有的 dictate 安装。Chrome 和桌面的配置目录应与当前登录会话一致。只想改变程序存放位置时，可以这样安装。
 
@@ -54,12 +65,22 @@ python3 scripts/dictate.py install
 
 ## 更新与旧版迁移
 
-先结束听写，处理待重试的录音和待插入的文字。更新会重启服务并清空内存历史。
+**先处理浮窗中的待办。** 更新会重启本机服务，清空内存中的录音、转写历史和待插入文字。扩展等待空闲后才重载，无法保护服务重启时的内存数据。
 
-- **从 0.3.0 或更早版本升级**。在 Chrome 停用旧扩展，在新源码或发布包根目录运行 `python3 scripts/dictate.py install`。如原安装自定义了目录，沿用原设置。加载安装器打印的目录。首次迁移会改变 ID，需重新授权常用网站。确认连接正常后可移除旧扩展。
-- **从 0.3.1 更新**。在新源码或发布包目录用 `python3 scripts/dictate.py install` 更新一次，沿用原安装路径以启用新启动器，然后重新加载现有扩展。
-- **后续更新**。在新源码或解压目录运行 `dictate update --source "$PWD"`。0.5.1 起，已安装的扩展重新连上本机服务后发现磁盘上是新版本，会在没有听写任务时自动重新加载，无需打开 `chrome://extensions`。从 0.5.0 或更早版本更新时，还需在 Chrome 手动重新加载一次扩展。同一安装目录下 ID 和网站授权保持不变。安装器先检查新代码，启动失败会恢复旧程序、扩展和启动配置。共享 Python 环境的依赖变更不在回退范围内。
-- **换电脑或移动安装目录**。在新位置重新安装并加载新目录。原机迁移前先卸载旧安装，默认保留设置和缓存。避免直接搬运虚拟环境和 Chrome 通信配置，它们记录了本机的实际路径。
+运行 `dictate status`，记录升级前的 `extensionVersion`。如果 `connected` 为 `false`，先核对 Chrome 扩展页中的版本。下载并解压新版本后，在新版本根目录按下表操作。
+
+| 正在运行的扩展版本 | 操作 |
+| --- | --- |
+| 0.5.1 及以后 | 运行 `dictate update --source "$PWD"`。服务重启后，扩展重新连接，发现磁盘版本变化时会等到空闲再重载 |
+| 0.3.2 至 0.5.0 | 运行同一条更新命令，然后到 `chrome://extensions` 点一次现有扩展的「重新加载」 |
+| 0.3.1 | 沿用原安装路径运行 `python3 scripts/dictate.py install`，启用新启动器，再手动重载一次 |
+| 0.3.0 及更早 | 停用旧扩展，沿用原安装设置运行 `python3 scripts/dictate.py install`，加载打印的新目录并重新授权常用网站。确认连通后再移除旧扩展 |
+
+更新后再次运行 `dictate status`，确认 `running`、`connected` 均为 `true`，`extensionVersion` 与新版本一致。若版本未变化，见 [升级排障](TROUBLESHOOTING.md#更新后版本没有变化)。
+
+- **更新由你发起**。扩展只检查本机已经安装的文件，不会从 GitHub 自动下载版本。同版本代码修改后需手动重新加载。
+- **保持原安装目录**。同一路径保留扩展 ID 和网站授权。换电脑或移动安装目录时需要重新安装、加载新目录并核对授权。虚拟环境和通信配置内含本机路径，请勿直接搬运。
+- **安装失败**。安装器先检查新代码，启动失败时回滚旧程序、扩展和启动配置。共享 Python 环境的依赖变动不在回退范围内。
 
 ## 关闭和卸载
 

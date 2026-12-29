@@ -4,6 +4,14 @@ Chrome 扩展使用 Native Messaging 主机 `com.chelizi.chatgpt_dictation`。�
 
 Chrome 消息以 4 字节本机字节序的无符号长度开头，后接 UTF-8 JSON。本机桥接进程按完整帧读取，输入上限为 1 MiB。Linux 服务与桥接器使用 Unix socket，按换行分隔 JSON。音频通过本次录音的临时麦克风传送，不通过消息传输。
 
+## 重连与重载
+
+扩展通过 `mode.version` 报告正在运行的版本。服务接受连接并返回 `hello` 后，0.5.1 起的扩展调用 `reloadIfUpdated()`，禁用缓存读取扩展目录中的 `manifest.json`，与 `chrome.runtime.getManifest().version` 比较。
+
+- 磁盘版本一致或读取失败时跳过重载。仅修改同版本代码时需手动重载。
+- 版本不同且队列仍有任务、任一路仍忙或主会话还存在时，每 2 秒复查一次是否空闲。空闲后调用 `chrome.runtime.reload()`，重连时重新报告版本。
+- 该机制只负责加载已经安装的扩展文件。安装器更新本机服务会清空进程内存，操作前仍须处理待办。
+
 ## 一段听写
 
 | 消息 | 方向 | 约定 |

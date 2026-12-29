@@ -40,13 +40,13 @@ python scripts/check.py
 
 ## 桌面快捷键与浮窗
 
-安装 Xvfb、xclip 和系统 GTK 3 后，`scripts/check.py` 自动增加两项独立虚拟桌面测试。`python tests/integration/desktop/desktop_keys.py` 使用实际 GTK 输入框和 XTest 按键，模拟扩展交付结果，验证 F8 取消、长按 F9 和松手重试。没有桌面依赖时检查脚本会明确显示跳过。
+安装 Xvfb、xclip、系统 GTK 3 和 WebKitGTK 4.1 后，`scripts/check.py` 自动增加两项独立虚拟桌面测试。`python tests/integration/desktop/desktop_keys.py` 使用实际 GTK 输入框和 XTest 按键，模拟扩展交付结果，验证 F8 取消、长按 F9 和松手重试。没有桌面依赖时检查脚本会明确显示跳过。
 
 桌面绑定测试需要 `dbus-run-session` 和 `gir1.2-atspi-2.0`。检查脚本会创建独立总线和临时运行目录。微信会话保护单元测试在 `tests/unit/platforms/linux/test_desktop.py` 中，使用模拟控件，不会访问真实会话。浏览器重载测试只在临时配置中启用开发者模式，核对标签数量、文档标识、草稿保护和模拟闲置后的复用。
 
 ### 浮窗贴边
 
-在已安装 python-xlib、系统 GTK3 和 Xvfb 的环境运行 `python tests/integration/desktop/docking.py`。测试使用独立虚拟屏幕和临时缓存，实际拖动 GTK 窗口，验证四边停靠、展开和收回、键盘焦点、重启恢复、重新拖动、错误重试与自动隐藏。无需登录或麦克风。
+在已安装 python-xlib、系统 GTK 3、WebKitGTK 4.1 和 Xvfb 的环境运行 `python tests/integration/desktop/docking.py`。测试使用独立虚拟屏幕和临时缓存，实际拖动 GTK 窗口，验证四边停靠、展开和收回、键盘焦点、重启恢复、重新拖动、错误重试与自动隐藏。菜单测试还检查主题切换和选项保存请求。无需登录或麦克风。
 
 ## 真实在线验收
 
@@ -80,7 +80,9 @@ python3 tests/integration/browser/launch/run-launch-chrome.py
 python3 tests/integration/installation/install-lifecycle.py --dependency-venv /path/to/dependency/venv
 ```
 
-需要 Xvfb、Chrome、Node、GTK 和包含运行依赖的 Python 环境。自动检查会在依赖齐全时调用此测试。测试使用临时 HOME、独立 socket 和虚拟桌面，验证自定义路径、重复安装、移动源码后更新、失败回退、桌面自启动、真实 Chrome 连接与卸载保留设置。临时 Chrome 配置不会登录 ChatGPT。测试复用 Python 依赖，不包括从零安装系统包。
+需要 Xvfb、Chrome、Node、GTK 3、WebKitGTK 4.1 和包含运行依赖的 Python 环境。自动检查会在依赖齐全时调用此测试。测试使用临时 HOME、独立 socket 和虚拟桌面，验证自定义路径、重复安装、移动源码后更新、失败回退、桌面自启动、真实 Chrome 连接与卸载保留设置。临时 Chrome 配置不会登录 ChatGPT。测试复用 Python 依赖，不包括从零安装系统包。
+
+自动重载用例先连接真实 Chrome，随后在临时安装中更新到测试版本 `9.9.9`，等待 `connected` 为真且 `extensionVersion` 与测试版本一致。此用例覆盖已支持自动重载的扩展，不覆盖第一次从旧扩展手动迁移。
 
 ## 真实页面适配器
 

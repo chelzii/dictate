@@ -2,16 +2,17 @@
 
 ## 开发环境
 
-支持 Python 3.10+、Node 22+ 和 Google Chrome。真实桌面功能以 Ubuntu X11 为目标。
+核心检查只要求 Python 3.10+。完整回归还需要 Node 22+ 和 Google Chrome，桌面目标为 Ubuntu X11。先装好[运行依赖](docs/INSTALL.md#环境)，再准备隔离桌面测试环境。
 
 ```bash
+sudo apt install xvfb dbus-daemon libatk-adaptor
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e '.[audio,test]'
 python scripts/check.py
 ```
 
-GTK/PyGObject 使用系统 Python，由 Ubuntu apt 安装，不能仅通过项目虚拟环境替代。`python scripts/check.py` 运行单元测试、编译检查和隔离 Chrome 回归；无需 ChatGPT 账号或桌面权限。Chrome 需支持测试使用的调试扩展加载接口，当前已验收 Chrome 151。
+GTK 3、WebKitGTK 4.1 和 AT-SPI 使用系统 Python 的 GI 绑定。完整检查使用临时 Chrome 配置和模拟听写页面，无需登录 ChatGPT。请核对输出中的 `SKIP`，确认本轮实际执行了哪些桌面检查。
 
 ## 代码边界
 

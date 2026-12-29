@@ -3,7 +3,7 @@
 ```mermaid
 flowchart LR
     K[全局 F9 / F8] --> D[本机 daemon]
-    D <--> H[GTK 悬浮窗]
+    D <--> H[GTK 窗口与 WebKitGTK 主题]
     D <--> B[Native Messaging bridge]
     B <--> E[Chrome 扩展]
     E <--> Q[按输入框调度]
@@ -28,12 +28,16 @@ flowchart LR
 | `native/dictate/platforms/linux/` | X11 事件循环、热键、剪贴板、PipeWire、GTK、AT-SPI、Unix socket、安装与环境检查 |
 | `native/dictate/devices/`、`platforms/linux/apps/` | 设备处理与桌面应用的额外校验，分别包含 reSpeaker 和微信 |
 | `native/dictate/ipc/protocol.py` | Native Messaging 消息分帧与 JSON 行解析 |
-| `native/dictate/theming.py`、`themes/`、`web/` | 悬浮窗主题：发现与选项、内置主题（经典、浮光、宠物）和加载主题的页面，均与平台无关。Linux 的 `overlay.py` 用 GTK 管窗口、拖动、停靠和菜单，状态文字在那里算好，交给透明 WebKit 视图里的主题绘制 |
+| `native/dictate/theming.py`、`themes/`、`web/` | 主题发现、选项和内置主题资源。Linux 的 `overlay.py` 用 GTK 管理窗口、拖动、停靠和菜单，并将状态交给 WebKitGTK 中的 `web/host.js` 绘制 |
 | `extension/background/` | `index.js` 接收命令，`queue.js` 调度，`session.js` 协调单路会话，`backend.js` 管理专用页，`recording.js` 接入麦克风，`transcription.js` 确认转写，`targets.js` 绑定和验证目标，`connection.js` 与 `timing.js` 管理网络检查和时限 |
 | `extension/content/`、`extension/popup/` | ChatGPT 页面适配、目标页操作与扩展面板 |
 | `tests/unit/`、`tests/integration/`、`tests/manual/` | 核心和平台单测、隔离集成、需人工协作的验收 |
 
 新增系统时由平台实现驱动同一个控制器。核心只依赖通用接口，扩展无需识别操作系统。详见 [平台接入](PLATFORMS.md) 和 [通信协议](PROTOCOL.md)。
+
+## 服务和扩展的版本
+
+安装器将服务源码和扩展放在独立安装目录中。更新时服务切换到新代码，扩展目录保持原路径。Chrome 中已运行的扩展会在本机连接恢复后检查磁盘版本，空闲时自行重载。0.5.1 以前的扩展需要手工完成第一次重载。见 [重连与重载](PROTOCOL.md#重连与重载)。
 
 ## 目标与任务
 

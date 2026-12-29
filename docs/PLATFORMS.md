@@ -12,9 +12,13 @@
 | 事件循环 | `runtime.py`、`hotkeys.py` | 监听热键，向 `Controller` 传递按键、面板与扩展消息，按 `deadlines()` 唤醒并执行 `tick()` |
 | 本机录音 | `audio.py` | 及时采集默认输入，建立可单独重建的网页音频输入，驱动 `pump_mic`，重试只回放已有 PCM |
 | 目标与粘贴 | `desktop.py`、`clipboard.py` | 绑定原控件，核验原内容、选区与会话，支持手动恢复 |
-| 界面和通信 | `panel.py`、`overlay.py`、`bridge.py` | 异步展示状态、接收操作、在 Chrome 和本机服务间中继消息 |
+| 界面和通信 | `panel.py`、`overlay.py`、`bridge.py` | 展示状态、接收操作，在 Chrome 与服务之间中继消息。Linux 使用 GTK 3 和 WebKitGTK 4.1 |
 
 `platforms/interfaces.py` 中的 `DesktopHooks`、`Microphone` 与 `Editor` 给出控制器需要的操作。平台运行时继承 `core.controller.Controller`，提供配置与缓存目录、面板和音量计。面板实现 `alive`、`send`、`close` 和重新启动回调 `on_spawn`。音量计实现 `refresh` 和 `stop`，将采样通知交给 `on_level`。文件描述符、系统句柄与事件等待机制由平台管理。
+
+### 浮窗与主题
+
+Linux 使用 GTK 管理键盘焦点、拖动和贴边，用 WebKitGTK 加载本地 `web/host.html`。主题通过 `mount`、`update` 和 `destroy` 接收窗口提供的状态。新平台可以复用内置主题及 `theming.py` 的选项解析，需要自行实现本地页面加载、尺寸回报和指针交互。浮窗页面和 Chrome 中的听写网页各自独立。
 
 ## 需要保持的行为
 
